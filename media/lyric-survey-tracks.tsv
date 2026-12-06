@@ -1,0 +1,28 @@
+# artist	title	album	seconds	expect   (input for Media.exe --survey; metadata as a player such as Spotify reports it)
+The Weeknd	Blinding Lights	After Hours	200	lyrics
+Billie Eilish	BIRDS OF A FEATHER	HIT ME HARD AND SOFT	210	lyrics
+Dua Lipa	Levitating	Future Nostalgia	203	lyrics
+Coldplay	Yellow	Parachutes	266	lyrics
+Arctic Monkeys	Do I Wanna Know?	AM	272	lyrics
+Nirvana	Smells Like Teen Spirit	Nevermind (Remastered)	301	lyrics
+The Beatles	Here Comes The Sun - Remastered 2009	Abbey Road (Remastered)	185	lyrics
+Queen	Bohemian Rhapsody - Remastered 2011	A Night At The Opera (2011 Remaster)	354	lyrics
+Fleetwood Mac	Dreams - 2004 Remaster	Rumours	257	lyrics
+David Bowie	"Heroes" - 2017 Remaster	"Heroes" (2017 Remaster)	371	lyrics
+Mark Ronson	Uptown Funk (feat. Bruno Mars)	Uptown Special	270	lyrics
+Calvin Harris	This Is What You Came For (feat. Rihanna)	This Is What You Came For	222	lyrics
+Eminem	Love The Way You Lie (feat. Rihanna)	Recovery	263	lyrics
+Rammstein	Du hast	Sehnsucht	234	lyrics
+Nena	99 Luftballons	Nena	233	lyrics
+Luis Fonsi, Daddy Yankee	Despacito	VIDA	229	lyrics
+ROSALÍA	DESPECHÁ	MOTOMAMI +	157	lyrics
+Soda Stereo	De Música Ligera	Canción Animal	212	lyrics
+YOASOBI	夜に駆ける	THE BOOK	261	lyrics
+米津玄師	Lemon	Lemon	255	lyrics
+BTS	Dynamite	Dynamite (DayTime Version)	199	lyrics
+IU	밤편지	Palette	253	lyrics
+周杰倫	晴天	葉惠美	269	lyrics
+Eagles	Hotel California - Live On MTV, 1994	Hell Freezes Over	432	lyrics
+Nirvana	Where Did You Sleep Last Night - Live	MTV Unplugged In New York	308	lyrics
+Hans Zimmer	Time	Inception (Music from the Motion Picture)	275	instrumental
+Ludovico Einaudi	Nuvole Bianche	Una Mattina	357	instrumental

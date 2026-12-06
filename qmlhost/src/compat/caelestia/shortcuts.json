@@ -1,0 +1,36 @@
+{
+  "version": 1,
+  "id": "caelestia",
+  "name": "caelestia-shell (caelestia-dots/shell)",
+  "source": "caelestia-dots/caelestia@66125ba hypr/hyprland/keybinds.lua + hypr/variables.lua (every hl.dsp.global(\"caelestia:*\") bind, SUPER -> Win)",
+  "comment": "GlobalShortcut default binds, applied when the running config matches `detect` and the shell's home\\.config\\qmlhost\\shortcuts.json does not override a key (\"\" there disables one). Embedded at :/qmlhost/shortcuts/caelestia.json (src/modules/desktop/CMakeLists.txt). \"Win\" = tap the Win key alone (Start menu suppressed; shell.json winKeyOpensShell). Win+chords Explorer owns (Win+N, Win+K) are taken with the keyboard hook.",
+  "detect": {
+    "allFiles": ["shell.qml", "services/Hypr.qml", "modules/drawers/Drawers.qml"],
+    "fileContains": { "shell.qml": "import Caelestia.Config" }
+  },
+  "shortcuts": {
+    "caelestia:launcher": "Win",
+    "caelestia:sidebar": "Win+N",
+    "caelestia:clearNotifs": "Ctrl+Alt+C",
+    "caelestia:showall": "Win+K",
+    "caelestia:mediaToggle": "Ctrl+Win+Space",
+    "caelestia:mediaNext": "Ctrl+Win+Equal",
+    "caelestia:mediaPrev": "Ctrl+Win+Minus",
+    "caelestia:mediaStop": "Ctrl+Win+Backspace",
+    "caelestia:screenshot": "Win+Shift+Alt+S"
+  },
+  "skipped": {
+    "caelestia:session": "CTRL + ALT + Delete is Windows' secure attention sequence; map another chord in shortcuts.json",
+    "caelestia:lock": "SUPER + L stays Windows' own lock (Win+L cannot be taken and locks the same way)",
+    "caelestia:screenshotFreeze": "SUPER + SHIFT + S stays Windows' Snipping Tool; caelestia's frozen picker is `caelestia screenshot -r -f` or a shortcuts.json chord",
+    "exec:caelestia screenshot": "Print (full-screen `caelestia screenshot`) stays Windows' (Windows 11 opens the Snipping Tool on PrtScn); run `caelestia screenshot` from the launcher or bind a GlobalShortcut",
+    "exec:caelestia record": "CTRL + ALT + R / SUPER + ALT + R / SUPER + SHIFT + ALT + R: screen recording is not implemented (and Win+Alt+R is Game Bar's recorder)",
+    "exec:hyprpicker": "SUPER + SHIFT + C: no colour picker (and Win+Shift+C is PowerToys' Color Picker)",
+    "caelestia:brightnessUp": "XF86MonBrightnessUp has no Windows virtual key (Windows handles brightness keys itself)",
+    "caelestia:brightnessDown": "XF86MonBrightnessDown has no Windows virtual key (Windows handles brightness keys itself)",
+    "caelestia:mediaToggle": "XF86AudioPlay/XF86AudioPause stay with Windows (its media keys drive the same sessions); Ctrl+Win+Space is bound",
+    "caelestia:mediaNext": "XF86AudioNext stays with Windows; Ctrl+Win+Equal is bound",
+    "caelestia:mediaPrev": "XF86AudioPrev stays with Windows; Ctrl+Win+Minus is bound",
+    "caelestia:mediaStop": "XF86AudioStop stays with Windows; Ctrl+Win+Backspace is bound"
+  }
+}

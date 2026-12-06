@@ -1,0 +1,10 @@
+{
+  "api": 1,
+  "id": "studio.graphite",
+  "name": "Graphite",
+  "publisher": "Desktop Studio",
+  "version": "1.0.0",
+  "kind": "isolated",
+  "entry": "theme.json",
+  "description": "Charcoal panels, white text, and compact corners."
+}

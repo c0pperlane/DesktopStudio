@@ -1,0 +1,65 @@
+{
+  "version": 1,
+  "id": "caelestia",
+  "name": "caelestia-shell (caelestia-dots/shell)",
+  "testedCommits": [
+    "77a7e1e7acd35581dd278cd97de25f1e889c0a7c"
+  ],
+  "comment": "Compat overlay applied by `QmlHost --apply-compat <configDir>` to a COPY of the config (Studio's importer does this at import time; user files are never edited in place). Text is matched with LF line endings and written back in the file's own EOL style. A patch whose `from` text is missing is skipped (already applied, or upstream changed) and reported. `qtBelow`: only applied when the deployed Qt is older than that version.",
+  "detect": {
+    "allFiles": [
+      "shell.qml",
+      "services/Hypr.qml",
+      "modules/drawers/Drawers.qml"
+    ],
+    "fileContains": {
+      "shell.qml": "import Caelestia.Config"
+    }
+  },
+  "patches": [
+    {
+      "id": "lyrics-no-overlap-loading",
+      "file": "modules/dashboard/media/LyricList.qml",
+      "note": "Upstream bug: Behavior on lyricList fades the list to opacity 1 regardless of state, so the old lyrics show over the loading indicator / 'No lyrics found' on track change.",
+      "from": "                property: \"opacity\"\n                to: 1\n                type: Anim.SlowEffects\n",
+      "to": "                property: \"opacity\"\n                // qmlhost-compat: only fade the list back in when lyrics are showing (else it overlaps \"Loading lyrics...\")\n                to: root.state === \"hasLyrics\" ? 1 : 0\n                type: Anim.SlowEffects\n"
+    },
+    {
+      "id": "elevation-corner-radii",
+      "file": "components/effects/Elevation.qml",
+      "qtBelow": "6.11",
+      "note": "Qt 6.11 added per-corner radii to RectangularShadow; on 6.10 they are declared as plain properties (drawn with the uniform radius).",
+      "from": "    property int level\n",
+      "to": "    property int level\n    // qmlhost-compat: per-corner radii are Qt 6.11; on 6.10 the shadow uses the uniform radius\n    property real topLeftRadius: -1\n    property real topRightRadius: -1\n    property real bottomLeftRadius: -1\n    property real bottomRightRadius: -1\n"
+    },
+    {
+      "id": "inputfield-char-id",
+      "file": "modules/lock/center/InputField.qml",
+      "qtBelow": "6.11",
+      "note": "`char` is a reserved word for Qt 6.10's JavaScript parser (ES3 future reserved words); Qt 6.11 accepts it as an id.",
+      "regex": "\\bchar\\b(?=[.\\s\\n])",
+      "to": "charItem"
+    },
+    {
+      "id": "brightness-follow-windows",
+      "file": "services/Brightness.qml",
+      "note": "Windows changes the panel brightness itself (Fn keys, quick settings); upstream only learns of changes it made. Follow them through `brightnessctl watch` (WmiMonitorBrightnessEvent) so the OSD's brightness slider opens and stays in sync.",
+      "from": "        property real brightness\n        property real queuedBrightness: NaN\n",
+      "to": "        property real brightness\n        property real queuedBrightness: NaN\n        // qmlhost-compat: follow changes Windows makes (Fn keys, quick settings, Settings) like a\n        // backlight change on Linux, so the OSD opens. `brightnessctl watch` streams \"<cur> <max>\";\n        // values for 1 s after our own setBrightness are echoes of it (a drag would jump back).\n        property double qmlhostSetAt: 0\n        readonly property Process qmlhostWatchProc: Process {\n            running: !monitor.isDdc && !monitor.isAppleDisplay\n            command: [\"brightnessctl\", \"watch\"]\n            stdout: SplitParser {\n                onRead: data => {\n                    const [cur, max] = data.trim().split(\" \");\n                    const value = parseInt(cur) / parseInt(max);\n                    if (isNaN(value) || Date.now() - monitor.qmlhostSetAt < 1000)\n                        return;\n                    if (Math.round(value * 100) !== Math.round(monitor.brightness * 100))\n                        monitor.brightness = value;\n                }\n            }\n        }\n"
+    },
+    {
+      "id": "brightness-follow-windows-echo",
+      "file": "services/Brightness.qml",
+      "note": "Companion of brightness-follow-windows: remember when the shell itself set the brightness, so the watch's echo does not move the slider back during a drag.",
+      "from": "            brightness = value;\n\n            if (isAppleDisplay)\n",
+      "to": "            brightness = value;\n            qmlhostSetAt = Date.now(); // qmlhost-compat: see qmlhostWatchProc\n\n            if (isAppleDisplay)\n"
+    },
+    {
+      "id": "areapicker-tmp-cachepath",
+      "file": "modules/areapicker/Picker.qml",
+      "note": "Use Quickshell.cachePath instead of /tmp and quote the path for wl-copy stdin redirection.",
+      "from": "        const tmpfile = Qt.resolvedUrl(`/tmp/caelestia-picker-${Quickshell.processId}-${Date.now()}.png`);\n        CUtils.saveItem(screencopy, tmpfile, Qt.rect(Math.ceil(rsx), Math.ceil(rsy), Math.floor(sw), Math.floor(sh)), path => {\n            if (root.loader.clipboardOnly) {\n                Quickshell.execDetached([\"sh\", \"-c\", \"wl-copy --type image/png < \" + path]);\n",
+      "to": "        const tmpfile = Qt.resolvedUrl(\"file:///\" + Quickshell.cachePath(`caelestia-picker-${Quickshell.processId}-${Date.now()}.png`)); // qmlhost-compat\n        CUtils.saveItem(screencopy, tmpfile, Qt.rect(Math.ceil(rsx), Math.ceil(rsy), Math.floor(sw), Math.floor(sh)), path => {\n            if (root.loader.clipboardOnly) {\n                Quickshell.execDetached([\"sh\", \"-c\", `wl-copy --type image/png < '${path}'`]);\n"
+    }
+  ]
+}

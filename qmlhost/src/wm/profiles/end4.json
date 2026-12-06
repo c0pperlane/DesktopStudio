@@ -1,0 +1,30 @@
+{
+  "version": 1,
+  "id": "end4-ii",
+  "source": "end-4/dots-hyprland@21733c3 dots/.config/hypr/hyprland/general.lua, colors.lua, rules.lua",
+  "comment": "Tiling values used when end_4's illogical-impulse runs and its Hyprland dotfiles are not found. colors.lua is written by matugen on Linux, so its border colours follow the shell's scheme here (primary / outline_variant with the file's alpha). Same keys as tiling.json; the self-test checks these against the parsed fixture.",
+  "detect": {
+    "allFiles": ["shell.qml", "modules/common/Directories.qml", "panelFamilies/WaffleFamily.qml"],
+    "fileContains": { "shell.qml": "IllogicalImpulseFamily" }
+  },
+  "layout": "dwindle",
+  "gapsIn": 4,
+  "gapsOut": 5,
+  "borderSize": 1,
+  "rounding": 18,
+  "activeBorder": "scheme:primary/77",
+  "inactiveBorder": "scheme:outline_variant/33",
+  "preserveSplit": true,
+  "float": [
+    { "title": "^(Open File)(.*)$" },
+    { "title": "^(Select a File)(.*)$" },
+    { "title": "^(Open Folder)(.*)$" },
+    { "title": "^(Save As)(.*)$" },
+    { "title": "^(Library)(.*)$" },
+    { "title": "^(File Upload)(.*)$" },
+    { "title": "^(.*)(wants to save)$" },
+    { "title": "^(.*)(wants to open)$" },
+    { "title": "^([Pp]icture[-\\s]?[Ii]n[-\\s]?[Pp]icture)(.*)$" },
+    { "title": ".*is sharing (a window|your screen).*" }
+  ]
+}

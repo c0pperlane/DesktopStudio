@@ -1,0 +1,13 @@
+/bin/
+/dist/
+/tools/
+/.tools/
+/.unlazy/
+/backup.old/
+/qmlhost/.tools/
+/qmlhost/.fixtures/
+/qmlhost/.work/
+/qmlhost/out*/
+*.log
+*.user
+*.private.xml

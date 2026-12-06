@@ -1,0 +1,9 @@
+{
+  "background": "#202020",
+  "panel": "#292929",
+  "text": "#F5F5F5",
+  "muted": "#BDBDBD",
+  "border": "#404040",
+  "font": "Segoe UI Variable Text",
+  "radius": 4
+}

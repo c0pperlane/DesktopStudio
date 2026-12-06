@@ -1,0 +1,38 @@
+{
+  "version": 1,
+  "id": "end4-ii",
+  "name": "end_4 dots-hyprland (illogical-impulse ii / waffle)",
+  "source": "end-4/dots-hyprland@21733c3 dots/.config/hypr/hyprland/keybinds.lua (every hl.dsp.global(\"quickshell:*\") bind, SUPER -> Win; the Super tap runs `qs ipc call search toggle`)",
+  "comment": "GlobalShortcut default binds, applied when the running config matches `detect` and the shell's home\\.config\\qmlhost\\shortcuts.json does not override a key (\"\" there disables one). Embedded at :/qmlhost/shortcuts/end4-ii.json (src/modules/desktop/CMakeLists.txt). \"Win\" = tap the Win key alone (Start menu suppressed; shell.json winKeyOpensShell), \"Win:hold\" = while Win is held. ipc:<target> <function> keys call an IpcHandler. Win+chords Explorer owns (Win+Tab, Win+V, Win+A, Win+N, ...) are taken with the keyboard hook.",
+  "detect": {
+    "allFiles": ["shell.qml", "modules/common/Directories.qml", "panelFamilies/WaffleFamily.qml"],
+    "fileContains": { "shell.qml": "IllogicalImpulseFamily" }
+  },
+  "shortcuts": {
+    "ipc:search toggle": "Win",
+    "quickshell:workspaceNumber": "Win:hold",
+    "quickshell:overviewWorkspacesToggle": "Win+Tab",
+    "quickshell:overviewClipboardToggle": "Win+V",
+    "quickshell:overviewEmojiToggle": "Win+Period",
+    "quickshell:sidebarLeftToggle": ["Win+A", "Win+B", "Win+O"],
+    "quickshell:sidebarLeftToggleDetach": "Alt+Win+A",
+    "quickshell:sidebarRightToggle": "Win+N",
+    "quickshell:cheatsheetToggle": "Win+Slash",
+    "quickshell:oskToggle": "Win+K",
+    "quickshell:mediaControlsToggle": "Win+M",
+    "quickshell:overlayToggle": "Win+G",
+    "quickshell:barToggle": "Win+J",
+    "quickshell:wallpaperSelectorToggle": "Ctrl+Win+T",
+    "quickshell:wallpaperSelectorRandom": "Ctrl+Alt+Win+T",
+    "quickshell:toggleLightDark": "Ctrl+Shift+Win+D",
+    "quickshell:panelFamilyCycle": "Ctrl+Win+P"
+  },
+  "skipped": {
+    "quickshell:sessionToggle": "CTRL + ALT + Delete is Windows' secure attention sequence; map another chord in shortcuts.json",
+    "quickshell:regionScreenshot": "SUPER + SHIFT + S stays Windows' Snipping Tool (region tools need screen capture: grim/slurp/ScreencopyView)",
+    "quickshell:regionSearch": "SUPER + SHIFT + A: region tools need screen capture, not available on Windows",
+    "quickshell:regionOcr": "SUPER + SHIFT + X: region tools need screen capture, not available on Windows",
+    "quickshell:screenTranslate": "SUPER + SHIFT + T: region tools need screen capture, not available on Windows",
+    "quickshell:regionRecord": "SUPER + SHIFT + R / SUPER + ALT + R: screen recording is not available on Windows"
+  }
+}

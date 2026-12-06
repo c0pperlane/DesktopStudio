@@ -1,0 +1,40 @@
+;; SDK v1 receives one UTF-8 JSON line per update and returns one frame.
+;; The uptime capability supplies a single integer field, uptimeSeconds.
+(module
+  (import "wasi_snapshot_preview1" "fd_read" (func $read (param i32 i32 i32 i32) (result i32)))
+  (import "wasi_snapshot_preview1" "fd_write" (func $write (param i32 i32 i32 i32) (result i32)))
+  (memory (export "memory") 1)
+  (data (i32.const 64) "{\22label\22:\22System uptime\22,\22text\22:\22")
+  (data (i32.const 160) " min\22}\0a")
+  (func (export "_start") (local $i i32) (local $n i32) (local $c i32) (local $digit i32) (local $pos i32)
+    (block $exit (loop $rows
+      (i32.store (i32.const 0) (i32.const 512))
+      (i32.store (i32.const 4) (i32.const 256))
+      (br_if $exit (call $read (i32.const 0) (i32.const 0) (i32.const 1) (i32.const 32)))
+      (br_if $exit (i32.eqz (i32.load (i32.const 32))))
+      (local.set $i (i32.const 0)) (local.set $n (i32.const 0))
+      (block $done (loop $parse
+        (br_if $done (i32.ge_u (local.get $i) (i32.load (i32.const 32))))
+        (local.set $c (i32.load8_u (i32.add (i32.const 512) (local.get $i))))
+        (local.set $digit (i32.sub (local.get $c) (i32.const 48)))
+        (if (i32.lt_u (local.get $digit) (i32.const 10))
+          (then (local.set $n (i32.add (i32.mul (local.get $n) (i32.const 10)) (local.get $digit)))))
+        (local.set $i (i32.add (local.get $i) (i32.const 1))) (br $parse)))
+      (local.set $n (i32.div_u (local.get $n) (i32.const 60))) (local.set $pos (i32.const 144))
+      (loop $digits
+        (local.set $pos (i32.sub (local.get $pos) (i32.const 1)))
+        (i32.store8 (local.get $pos) (i32.add (i32.const 48) (i32.rem_u (local.get $n) (i32.const 10))))
+        (local.set $n (i32.div_u (local.get $n) (i32.const 10))) (br_if $digits (local.get $n)))
+      (local.set $n (i32.sub (i32.const 144) (local.get $pos)))
+      (memory.copy (i32.const 256) (i32.const 64) (i32.const 33))
+      (memory.copy (i32.const 289) (local.get $pos) (local.get $n))
+      (memory.copy (i32.add (i32.const 289) (local.get $n)) (i32.const 160) (i32.const 7))
+      (i32.store (i32.const 0) (i32.const 256))
+      (i32.store (i32.const 4) (i32.add (i32.const 40) (local.get $n)))
+      (loop $send
+        (br_if $exit (call $write (i32.const 1) (i32.const 0) (i32.const 1) (i32.const 32)))
+        (i32.store (i32.const 0) (i32.add (i32.load (i32.const 0)) (i32.load (i32.const 32))))
+        (i32.store (i32.const 4) (i32.sub (i32.load (i32.const 4)) (i32.load (i32.const 32))))
+        (br_if $send (i32.load (i32.const 4))))
+      (br $rows))))
+)

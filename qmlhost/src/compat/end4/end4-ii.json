@@ -1,0 +1,224 @@
+{
+  "version": 1,
+  "id": "end4-ii",
+  "name": "end_4 dots-hyprland (illogical-impulse ii / waffle)",
+  "testedCommits": [
+    "21733c3ca7f4edc20faafedea844dc96002c6f7f"
+  ],
+  "comment": "Compat overlay applied by `QmlHost --apply-compat <configDir>` to a COPY of dots/.config/quickshell/ii (see src/host/compatoverlay.cpp). Populates the vendored `rounded-polygon-qmljs` submodule when missing (GitHub ZIP downloads) and fixes XDG paths, Waffle IPC collisions, bound-scope lookups, and upstream schema mismatches.",
+  "detect": {
+    "allFiles": [
+      "shell.qml",
+      "modules/common/Directories.qml",
+      "panelFamilies/WaffleFamily.qml"
+    ],
+    "fileContains": {
+      "shell.qml": "IllogicalImpulseFamily"
+    }
+  },
+  "vendorDirs": {
+    "modules/common/widgets/shapes": {
+      "marker": "ShapeCanvas.qml",
+      "resource": ":/qmlhost/vendor/end4-shapes",
+      "note": "Vendored end-4/rounded-polygon-qmljs (Apache-2.0) for GitHub ZIP downloads where git submodules are empty."
+    }
+  },
+  "patches": [
+    {
+      "id": "dirs-home",
+      "file": "modules/common/Directories.qml",
+      "note": "StandardPaths.HomeLocation is the real Windows folder (and not XDG); point it at the shell's fake home.",
+      "from": "readonly property string home: StandardPaths.standardLocations(StandardPaths.HomeLocation)[0]\n",
+      "to": "readonly property string home: \"file:///\" + Quickshell.env(\"HOME\") // qmlhost-compat: XDG dir in the fake home\n"
+    },
+    {
+      "id": "dirs-config",
+      "file": "modules/common/Directories.qml",
+      "note": "StandardPaths.ConfigLocation is the real Windows folder (and not XDG); point it at the shell's fake home.",
+      "from": "readonly property string config: StandardPaths.standardLocations(StandardPaths.ConfigLocation)[0]\n",
+      "to": "readonly property string config: \"file:///\" + Quickshell.env(\"XDG_CONFIG_HOME\") // qmlhost-compat: XDG dir in the fake home\n"
+    },
+    {
+      "id": "dirs-state",
+      "file": "modules/common/Directories.qml",
+      "note": "StandardPaths.StateLocation is the real Windows folder (and not XDG); point it at the shell's fake home.",
+      "from": "readonly property string state: StandardPaths.standardLocations(StandardPaths.StateLocation)[0]\n",
+      "to": "readonly property string state: \"file:///\" + Quickshell.env(\"XDG_STATE_HOME\") + \"/quickshell\" // qmlhost-compat: XDG dir in the fake home\n"
+    },
+    {
+      "id": "dirs-cache",
+      "file": "modules/common/Directories.qml",
+      "note": "StandardPaths.CacheLocation is the real Windows folder (and not XDG); point it at the shell's fake home.",
+      "from": "readonly property string cache: StandardPaths.standardLocations(StandardPaths.CacheLocation)[0]\n",
+      "to": "readonly property string cache: \"file:///\" + Quickshell.env(\"XDG_CACHE_HOME\") + \"/quickshell\" // qmlhost-compat: XDG dir in the fake home\n"
+    },
+    {
+      "id": "dirs-genericCache",
+      "file": "modules/common/Directories.qml",
+      "note": "StandardPaths.GenericCacheLocation is the real Windows folder (and not XDG); point it at the shell's fake home.",
+      "from": "readonly property string genericCache: StandardPaths.standardLocations(StandardPaths.GenericCacheLocation)[0]\n",
+      "to": "readonly property string genericCache: \"file:///\" + Quickshell.env(\"XDG_CACHE_HOME\") // qmlhost-compat: XDG dir in the fake home\n"
+    },
+    {
+      "id": "dirs-pictures",
+      "file": "modules/common/Directories.qml",
+      "note": "Point Pictures at the shell's fake home Pictures folder (populated with junctions to Windows wallpapers).",
+      "from": "readonly property string pictures: StandardPaths.standardLocations(StandardPaths.PicturesLocation)[0]\n",
+      "to": "readonly property string pictures: \"file:///\" + Quickshell.env(\"HOME\") + \"/Pictures\" // qmlhost-compat: XDG Pictures in fake home\n"
+    },
+    {
+      "id": "dirs-face-slash",
+      "file": "modules/common/Directories.qml",
+      "note": "Directories.home has no trailing slash; add '/' before .face and .face.icon.",
+      "regex": "\\$\\{Directories\\.home\\}\\.face",
+      "to": "${Directories.home}/.face"
+    },
+    {
+      "id": "dirs-mkdir-aiprompts",
+      "file": "modules/common/Directories.qml",
+      "note": "Create userAiPrompts directory on startup so FileView watches do not warn.",
+      "from": "        Quickshell.execDetached([\"mkdir\", \"-p\", `${userActions}`])\n",
+      "to": "        Quickshell.execDetached([\"mkdir\", \"-p\", `${userActions}`])\n        Quickshell.execDetached([\"mkdir\", \"-p\", `${userAiPrompts}`]) // qmlhost-compat\n"
+    },
+    {
+      "id": "dirs-tmp",
+      "file": "modules/common/Directories.qml",
+      "note": "/tmp is the current drive's root on Windows; temp files go under the fake home's .cache/tmp.",
+      "regex": "\"/tmp/quickshell",
+      "to": "Quickshell.env(\"XDG_CACHE_HOME\") + \"/tmp/quickshell"
+    },
+    {
+      "id": "dirs-tmp-template",
+      "file": "modules/common/Directories.qml",
+      "note": "Same as dirs-tmp, for template strings.",
+      "regex": "`/tmp/quickshell",
+      "to": "`${Quickshell.env(\"XDG_CACHE_HOME\")}/tmp/quickshell"
+    },
+    {
+      "id": "ai-tmp",
+      "file": "services/Ai.qml",
+      "note": "Same as dirs-tmp.",
+      "regex": "\"/tmp/quickshell",
+      "to": "Quickshell.env(\"XDG_CACHE_HOME\") + \"/tmp/quickshell"
+    },
+    {
+      "id": "brightness-tmp",
+      "file": "services/Brightness.qml",
+      "note": "Same as dirs-tmp.",
+      "regex": "\"/tmp/quickshell",
+      "to": "Quickshell.env(\"XDG_CACHE_HOME\") + \"/tmp/quickshell"
+    },
+    {
+      "id": "trim-file-protocol-drive",
+      "file": "modules/common/functions/FileUtils.qml",
+      "note": "file:///C:/x must become C:/x (not /C:/x) on Windows.",
+      "from": "        return s.startsWith(\"file://\") ? s.slice(7) : s;\n",
+      "to": "        s = s.startsWith(\"file://\") ? s.slice(7) : s;\n        return /^\\/[A-Za-z]:\\//.test(s) ? s.slice(1) : s; // qmlhost-compat: file:///C:/x -> C:/x\n"
+    },
+    {
+      "id": "waffle-taskview-ipc-target",
+      "file": "modules/waffle/taskView/WaffleTaskView.qml",
+      "note": "WaffleTaskView registered IpcHandler target 'search', colliding with WaffleStartMenu and opening Task View on Win tap instead of Start Menu.",
+      "from": "    IpcHandler {\n        target: \"search\"\n",
+      "to": "    IpcHandler {\n        target: \"taskView\" // qmlhost-compat: avoid collision with WaffleStartMenu 'search'\n"
+    },
+    {
+      "id": "waffle-startbutton-search-ipc",
+      "file": "modules/waffle/bar/StartButton.qml",
+      "note": "StartButton context menu Search action called non-existent 'overview' target in Waffle; route to 'search'.",
+      "from": "Quickshell.execDetached([\"qs\", \"-p\", Quickshell.shellPath(\"\"), \"ipc\", \"call\", \"overview\", \"toggle\"]);",
+      "to": "Quickshell.execDetached([\"qs\", \"-p\", Quickshell.shellPath(\"\"), \"ipc\", \"call\", \"search\", \"toggle\"]); // qmlhost-compat"
+    },
+    {
+      "id": "waffle-startmenu-filter-pinned",
+      "file": "modules/waffle/startMenu/startPage/StartPageApps.qml",
+      "note": "Filter null DesktopEntries when a Linux pinned app id has no installed equivalent.",
+      "from": "desktopEntries: Config.options.launcher.pinnedApps.map(appId => DesktopEntries.byId(appId))\n",
+      "to": "desktopEntries: Config.options.launcher.pinnedApps.map(appId => DesktopEntries.byId(appId)).filter(Boolean) // qmlhost-compat\n"
+    },
+    {
+      "id": "waffle-appbutton-center-parent",
+      "file": "modules/waffle/bar/AppButton.qml",
+      "note": "QtQuick anchors.centerIn only accepts parent, not sibling root.background.",
+      "from": "        anchors.centerIn: root.background\n",
+      "to": "        anchors.centerIn: parent // qmlhost-compat: valid centerIn target\n"
+    },
+    {
+      "id": "ii-searchbar-bound-accepted",
+      "file": "modules/ii/overview/SearchBar.qml",
+      "note": "Under pragma ComponentBehavior: Bound, appResults lives in SearchWidget.qml; emit signal accepted() instead of referencing out-of-scope appResults.",
+      "from": "    property string searchingText\n",
+      "to": "    property string searchingText\n    signal accepted() // qmlhost-compat: bound-safe Enter handler\n"
+    },
+    {
+      "id": "ii-searchbar-onaccepted-emit",
+      "file": "modules/ii/overview/SearchBar.qml",
+      "note": "Emit root.accepted() when Enter is pressed in searchInput.",
+      "from": "        onAccepted: {\n            if (appResults.count > 0) {\n                // Get the first visible delegate and trigger its click\n                let firstItem = appResults.itemAtIndex(0);\n                if (firstItem && firstItem.clicked) {\n                    firstItem.clicked();\n                }\n            }\n        }\n",
+      "to": "        onAccepted: root.accepted() // qmlhost-compat: handled in SearchWidget.qml\n"
+    },
+    {
+      "id": "ii-searchwidget-handle-accepted",
+      "file": "modules/ii/overview/SearchWidget.qml",
+      "note": "Activate first search result from SearchBar.accepted() where appResults is in lexical scope.",
+      "from": "            SearchBar {\n                id: searchBar\n",
+      "to": "            SearchBar {\n                id: searchBar\n                onAccepted: { // qmlhost-compat: bound-safe Enter activation\n                    if (appResults.count > 0) {\n                        let firstItem = appResults.itemAtIndex(0);\n                        if (firstItem && firstItem.clicked) firstItem.clicked();\n                    }\n                }\n"
+    },
+    {
+      "id": "ii-notif-popup-monitor-prop",
+      "file": "modules/ii/notificationPopup/NotificationPopup.qml",
+      "note": "Config.qml defines Config.options.notifications.monitor, not forceMonitor.",
+      "regex": "\\.notifications\\.forceMonitor\\b",
+      "to": ".notifications.monitor"
+    },
+    {
+      "id": "settings-interface-monitor-prop",
+      "file": "modules/settings/InterfaceConfig.qml",
+      "note": "Config.qml defines Config.options.notifications.monitor, not forceMonitor.",
+      "regex": "\\.notifications\\.forceMonitor\\b",
+      "to": ".notifications.monitor"
+    },
+    {
+      "id": "ii-bar-widgetpadding-nullsafe",
+      "file": "modules/ii/bar/BarContent.qml",
+      "note": "Guard undefined workspacesWidget.widgetPadding with default 4.",
+      "from": "            padding: workspacesWidget.widgetPadding\n",
+      "to": "            padding: workspacesWidget.widgetPadding ?? 4 // qmlhost-compat\n"
+    },
+    {
+      "id": "common-toolbartabbar-nullsafe",
+      "file": "modules/common/widgets/ToolbarTabBar.qml",
+      "note": "Null-safe targetItem before Repeater children populate.",
+      "from": "        property Item targetItem: contentItem.children[root.currentIndex]\n        AnimatedTabIndexPair {\n            id: leftBound\n            idx1Duration: 50\n            idx2Duration: 200\n            index: activeIndicator.targetItem.x\n        }\n        AnimatedTabIndexPair {\n            id: rightBound\n            idx1Duration: 50\n            idx2Duration: 200\n            index: activeIndicator.targetItem.x + activeIndicator.targetItem.width\n        }\n",
+      "to": "        property Item targetItem: contentItem.children[root.currentIndex] ?? null // qmlhost-compat\n        AnimatedTabIndexPair {\n            id: leftBound\n            idx1Duration: 50\n            idx2Duration: 200\n            index: activeIndicator.targetItem?.x ?? 0\n        }\n        AnimatedTabIndexPair {\n            id: rightBound\n            idx1Duration: 50\n            idx2Duration: 200\n            index: (activeIndicator.targetItem?.x ?? 0) + (activeIndicator.targetItem?.width ?? 0)\n        }\n"
+    },
+    {
+      "id": "ii-cookieclock-quiet-missing-category",
+      "file": "modules/ii/background/widgets/clock/CookieClock.qml",
+      "note": "category.txt is optional until AI wallpaper categorization runs; suppress FileView error spam.",
+      "from": "    FileView {\n        id: categoryFileView\n        path: Config.ready ? Directories.generatedWallpaperCategoryPath : \"\"\n",
+      "to": "    FileView {\n        id: categoryFileView\n        printErrors: false // qmlhost-compat\n        path: Config.ready ? Directories.generatedWallpaperCategoryPath : \"\"\n"
+    },
+    {
+      "id": "services-translation-quiet-and-en-fallback",
+      "file": "services/Translation.qml",
+      "note": "Fallback non-US English locales (e.g. en_GB) to en_US when missing and silence optional generated translation FileView errors.",
+      "from": "        if (configLang !== \"auto\")\n            return configLang;\n\n        return Qt.locale().name;\n",
+      "to": "        if (configLang !== \"auto\")\n            return configLang;\n\n        const sysLoc = Qt.locale().name; // qmlhost-compat\n        return (sysLoc.startsWith(\"en_\") && !root.allAvailableLanguages.includes(sysLoc)) ? \"en_US\" : sysLoc;\n"
+    },
+    {
+      "id": "services-translation-reader-quiet",
+      "file": "services/Translation.qml",
+      "note": "Generated translations file is optional; avoid logging FileView error when absent.",
+      "from": "        path: \"\"\n",
+      "to": "        printErrors: false // qmlhost-compat\n        path: \"\"\n"
+    },
+    {
+      "id": "ii-lock-no-maxint-workspace",
+      "file": "modules/ii/lock/Lock.qml",
+      "note": "Windows virtual desktops are real COM desktops; WlSessionLock covers all monitors without switching to workspace 2147483646.",
+      "from": "                Quickshell.execDetached([\"bash\", \"-c\", batch])\n",
+      "to": "                void(batch) // qmlhost-compat: WlSessionLock overlays monitors directly on Windows\n"
+    }
+  ]
+}

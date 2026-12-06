@@ -1,0 +1,28 @@
+{
+  "version": 1,
+  "id": "caelestia",
+  "source": "caelestia-dots/caelestia@66125ba hypr/variables.lua + hyprland/general.lua, decoration.lua, rules.lua",
+  "comment": "Tiling values used when caelestia-shell runs and its Hyprland dotfiles (caelestia-dots/caelestia hypr/) are not found (home\\.config\\hypr, the imported folder or zip). Same keys as tiling.json. The self-test checks these against the parsed fixture.",
+  "detect": {
+    "allFiles": ["shell.qml", "services/Hypr.qml", "modules/drawers/Drawers.qml"],
+    "fileContains": { "shell.qml": "import Caelestia.Config" }
+  },
+  "layout": "dwindle",
+  "gapsIn": 5,
+  "gapsOut": 10,
+  "singleWindowGapsOut": 20,
+  "borderSize": 1,
+  "rounding": 15,
+  "activeBorder": "scheme:primary/e6",
+  "inactiveBorder": "scheme:onSurfaceVariant/11",
+  "preserveSplit": true,
+  "float": [
+    { "title": "Picture(-| )in(-| )[Pp]icture" },
+    { "title": "File (Operation|Upload)( Progress)?" },
+    { "title": ".* Properties" },
+    { "title": "Rename \".*\"" },
+    { "title": "(Select|Open)( a)? (File|Folder)(s)?" },
+    { "title": "Save As" },
+    { "class": "steam", "title": "Friends List" }
+  ]
+}

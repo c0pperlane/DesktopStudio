@@ -1,0 +1,12 @@
+{
+  "api": 1,
+  "id": "studio.memory",
+  "name": "Available memory",
+  "publisher": "Desktop Studio",
+  "version": "1.0.0",
+  "description": "Available physical memory, supplied by a local native widget.",
+  "kind": "native",
+  "entry": "widget.dll",
+  "refreshSeconds": 2,
+  "capabilities": ["input"]
+}

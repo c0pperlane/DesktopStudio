@@ -1,0 +1,14 @@
+{
+  "api": 1,
+  "id": "studio.uptime",
+  "name": "System uptime",
+  "publisher": "Desktop Studio",
+  "version": "1.0.0",
+  "description": "Minutes since Windows started, updated once a minute.",
+  "kind": "isolated",
+  "entry": "widget.wat",
+  "refreshSeconds": 60,
+  "capabilities": [
+    "uptime"
+  ]
+}

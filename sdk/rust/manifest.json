@@ -1,0 +1,14 @@
+{
+  "api": 1,
+  "id": "example.rust",
+  "name": "Rust uptime",
+  "publisher": "Local developer",
+  "version": "1.0.0",
+  "description": "An isolated WASI uptime widget.",
+  "kind": "isolated",
+  "entry": "widget.wasm",
+  "refreshSeconds": 60,
+  "capabilities": [
+    "uptime"
+  ]
+}
