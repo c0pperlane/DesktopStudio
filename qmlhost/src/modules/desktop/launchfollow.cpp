@@ -1,5 +1,7 @@
 #include "launchfollow.hpp"
 
+#include <algorithm>
+
 #include <qcoreapplication.h>
 #include <qdatetime.h>
 #include <qhash.h>
@@ -78,6 +80,100 @@ struct Facts {
 	DWORD pid = 0;
 };
 
+QString monitorAliasForHmon(HMONITOR mon, const DesktopModel* model) {
+	if (!mon || !model) return {};
+	MONITORINFOEXW mi {};
+	mi.cbSize = sizeof(mi);
+	if (!GetMonitorInfoW(mon, &mi)) return {};
+	const auto dev = QString::fromWCharArray(mi.szDevice);
+	for (const auto& m: model->monitors()) {
+		if (m.description.compare(dev, Qt::CaseInsensitive) == 0) return m.name;
+	}
+	return {};
+}
+
+QString targetMonitorForLaunch(const DesktopModel* model) {
+	if (!model || model->monitors().isEmpty()) return {};
+	POINT pt {};
+	if (GetCursorPos(&pt)) {
+		if (auto alias = monitorAliasForHmon(MonitorFromPoint(pt, MONITOR_DEFAULTTONULL), model); !alias.isEmpty()) {
+			return alias;
+		}
+	}
+	for (const auto& m: model->monitors()) {
+		if (m.id == model->focusedMonitor()) return m.name;
+	}
+	return model->monitors().first().name;
+}
+
+bool moveWindowToMonitor(HWND h, DesktopModel* model, const QString& targetMon) {
+	if (!h || !IsWindow(h) || IsIconic(h) || !model || targetMon.isEmpty()) return false;
+	QString targetDesc;
+	for (const auto& m: model->monitors()) {
+		if (m.name == targetMon) {
+			targetDesc = m.description;
+			break;
+		}
+	}
+	if (targetDesc.isEmpty()) return false;
+	struct Find {
+		QString dev;
+		HMONITOR hmon = nullptr;
+		MONITORINFOEXW mi {};
+	} find {targetDesc};
+	EnumDisplayMonitors(
+	    nullptr, nullptr,
+	    [](HMONITOR mon, HDC, LPRECT, LPARAM raw) -> BOOL {
+		    auto* f = reinterpret_cast<Find*>(raw);
+		    MONITORINFOEXW mi {};
+		    mi.cbSize = sizeof(mi);
+		    if (GetMonitorInfoW(mon, &mi) && f->dev.compare(QString::fromWCharArray(mi.szDevice), Qt::CaseInsensitive) == 0) {
+			    f->hmon = mon;
+			    f->mi = mi;
+			    return FALSE;
+		    }
+		    return TRUE;
+	    },
+	    reinterpret_cast<LPARAM>(&find)
+	);
+	if (!find.hmon) return false;
+	bool moved = false;
+	if (MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST) != find.hmon) {
+		RECT wr {};
+		GetWindowRect(h, &wr);
+		const auto& work = find.mi.rcWork;
+		int ww = std::max(1, static_cast<int>(wr.right - wr.left));
+		int wh = std::max(1, static_cast<int>(wr.bottom - wr.top));
+		int mw = std::max(1, static_cast<int>(work.right - work.left));
+		int mh = std::max(1, static_cast<int>(work.bottom - work.top));
+		int w = std::min(ww, mw);
+		int hh = std::min(wh, mh);
+		int x = work.left + (mw - w) / 2;
+		int y = work.top + (mh - hh) / 2;
+		const bool zoomed = IsZoomed(h) != FALSE;
+		if (zoomed) ShowWindowAsync(h, SW_RESTORE);
+		moved = SetWindowPos(h, nullptr, x, y, w, hh, SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS) != FALSE;
+		if (zoomed) ShowWindowAsync(h, SW_MAXIMIZE);
+	}
+	if (auto& td = desktop::tilingDispatch(); td) {
+		const auto addrArg = QString("mon:%1,address:0x%2").arg(targetMon, hwndAddress(reinterpret_cast<quintptr>(h)));
+		const int r = td("movewindow", addrArg);
+		if (r == 1) {
+			moved = true;
+		} else if (r == 0) {
+			// windowAdded may reach LaunchFollow before Manager; retry on the next tick once Manager manages it.
+			const quintptr hwndVal = reinterpret_cast<quintptr>(h);
+			QTimer::singleShot(0, model, [hwndVal, targetMon] {
+				if (!IsWindow(reinterpret_cast<HWND>(hwndVal))) return;
+				if (auto& dispatch = desktop::tilingDispatch(); dispatch) {
+					dispatch("movewindow", QString("mon:%1,address:0x%2").arg(targetMon, hwndAddress(hwndVal)));
+				}
+			});
+		}
+	}
+	return moved;
+}
+
 Facts factsFor(HWND hwnd, DesktopModel* model) {
 	Facts out;
 	GetWindowThreadProcessId(hwnd, &out.pid);
@@ -94,6 +190,13 @@ Facts factsFor(HWND hwnd, DesktopModel* model) {
 	if (out.f.workspace == kWorkspaceQueryFailed && model) {
 		if (const auto* w = model->window(reinterpret_cast<quintptr>(hwnd))) out.f.workspace = w->workspace;
 		else out.f.workspace = 0;
+	}
+	if (model) {
+		if (const auto* w = model->window(reinterpret_cast<quintptr>(hwnd)); w && !w->monitor.isEmpty()) {
+			out.f.monitor = w->monitor;
+		} else {
+			out.f.monitor = monitorAliasForHmon(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONULL), model);
+		}
 	}
 	auto down = [](int vk) { return (GetAsyncKeyState(vk) & 0x8000) != 0; };
 	out.f.switcher = down(VK_MENU) || down(VK_LWIN) || down(VK_RWIN);
@@ -194,7 +297,8 @@ void LaunchFollow::attach(DesktopModel* m) {
 }
 
 void LaunchFollow::note(const launchfollow::AppId& app, const QString& source, int capturedWorkspace, bool silent) {
-	if (!this->enabled || !this->model || this->model->workspaces().size() < 2) return;
+	const bool multiMon = this->model && this->model->monitors().size() > 1;
+	if (!this->enabled || !this->model || (this->model->workspaces().size() < 2 && !multiMon)) return;
 	const auto now = nowMs();
 
 	// Guard against ds-shim overwriting an active launcher/exec intent's workspace 20-50ms later
@@ -204,6 +308,7 @@ void LaunchFollow::note(const launchfollow::AppId& app, const QString& source, i
 			if (!this->intent.app.exes.contains(e)) this->intent.app.exes.append(e);
 		}
 		if (this->intent.app.aumid.isEmpty() && !app.aumid.isEmpty()) this->intent.app.aumid = app.aumid;
+		if (this->intent.monitor.isEmpty() && multiMon) this->intent.monitor = targetMonitorForLaunch(this->model);
 		this->prePull();
 		return;
 	}
@@ -213,6 +318,7 @@ void LaunchFollow::note(const launchfollow::AppId& app, const QString& source, i
 	this->intent.at = now;
 	this->intent.source = source;
 	this->intent.silent = silent;
+	this->intent.monitor = multiMon ? targetMonitorForLaunch(this->model) : QString();
 	this->pending = this->intent.workspace > 0;
 	if (!this->pending) return;
 	logOnce("launch-follow-" + app.exes.join(',') + app.aumid,
@@ -293,6 +399,7 @@ bool LaunchFollow::inspectWindow(quintptr hwndRaw, bool fromWindowAdded) {
 	if (action == launchfollow::Action::None) return false;
 
 	const auto target = this->intent.workspace;
+	const auto targetMon = this->intent.monitor;
 	const bool silent = this->intent.silent;
 	this->pending = false;
 	this->poll.stop();
@@ -305,13 +412,18 @@ bool LaunchFollow::inspectWindow(quintptr hwndRaw, bool fromWindowAdded) {
 		return true;
 	}
 
-	const auto moved = this->model->moveAnyWindow(hwnd, target);
+	const bool needWsMove = facts.f.workspace != target;
+	const auto moved = needWsMove ? this->model->moveAnyWindow(hwnd, target) : true;
+	const bool needMonMove = !targetMon.isEmpty() && facts.f.monitor != targetMon;
+	const bool movedMon = needMonMove ? moveWindowToMonitor(h, this->model, targetMon) : false;
 	if (!silent && current != target) this->model->switchWorkspace(target);
-	qCInfo(logDesktop).noquote() << QString("launch follow: %1 %2 %3 on workspace %4; %5 to workspace %6")
+	qCInfo(logDesktop).noquote() << QString("launch follow: %1 %2 %3 on workspace %4%5; %6")
 	                                    .arg(this->intent.source, fromWindowAdded ? "opened" : "activated", facts.f.exe)
 	                                    .arg(facts.f.workspace)
-	                                    .arg(moved ? "moved" : "could not move it")
-	                                    .arg(target);
+	                                    .arg(facts.f.monitor.isEmpty() ? QString() : QString(" (%1)").arg(facts.f.monitor))
+	                                    .arg(needWsMove
+	                                             ? QString("%1 to workspace %2").arg(moved ? "moved" : "could not move it").arg(target)
+	                                             : QString("%1 to monitor %2").arg(movedMon ? "moved" : "kept on").arg(targetMon));
 	if (!silent) {
 		QTimer::singleShot(120, this, [hwnd] {
 			auto wh = reinterpret_cast<HWND>(hwnd);
@@ -344,12 +456,12 @@ void LaunchFollow::check() {
 	for (auto h: this->model->windowOrder()) {
 		const auto* w = this->model->window(h);
 		if (!w) continue;
-		if (!launchfollow::matches(this->intent.app, {w->appClass, {}, w->workspace, false})) continue;
-		// Only pull non-matching-workspace windows if newly appeared or if user was yanked away.
-		if (w->workspace == this->intent.workspace && this->model->liveCurrentWorkspace() == this->intent.workspace) continue;
-		if (this->model->liveCurrentWorkspace() != this->intent.workspace) {
-			if (this->inspectWindow(h, true)) return;
-		}
+		if (!launchfollow::matches(this->intent.app, {w->appClass, {}, w->workspace, false, w->monitor})) continue;
+		// Only pull non-matching-workspace/monitor windows if newly appeared or if user was yanked away.
+		const bool wrongMon = !this->intent.monitor.isEmpty() && !w->monitor.isEmpty() && w->monitor != this->intent.monitor;
+		const bool wrongWs = w->workspace != this->intent.workspace || this->model->liveCurrentWorkspace() != this->intent.workspace;
+		if (!wrongWs && !wrongMon) continue;
+		if (this->inspectWindow(h, true)) return;
 	}
 }
 

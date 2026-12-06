@@ -2,9 +2,11 @@
 #include <algorithm>
 
 #include <qcontainerfwd.h>
+#include <qguiapplication.h>
 #include <qlogging.h>
 #include <qobject.h>
 #include <qquickitem.h>
+#include <qscreen.h>
 #include <qsize.h>
 #include <qtmetamacros.h>
 #include <qvectornd.h>
@@ -205,6 +207,154 @@ void PopupAnchor::updateAnchor() {
 
 static PopupPositioner* POSITIONER = nullptr; // NOLINT
 
+QRect computePopupRepositionGeometry(
+    const QRect& screenGeometry,
+    const QRect& anchorRectGeometry,
+    const QSize& windowSize,
+    Edges::Flags anchorEdges,
+    Edges::Flags anchorGravity,
+    PopupAdjustment::Flags adjustment
+) {
+	int width = windowSize.width();
+	int height = windowSize.height();
+
+	const auto anchorX = anchorEdges.testFlag(Edges::Left)  ? anchorRectGeometry.left()
+	                   : anchorEdges.testFlag(Edges::Right) ? anchorRectGeometry.right()
+	                                                        : anchorRectGeometry.center().x();
+
+	const auto anchorY = anchorEdges.testFlag(Edges::Top)    ? anchorRectGeometry.top()
+	                   : anchorEdges.testFlag(Edges::Bottom) ? anchorRectGeometry.bottom()
+	                                                         : anchorRectGeometry.center().y();
+
+	auto calcEffectiveX = [&](Edges::Flags gravity, int ax) {
+		const auto ex = gravity.testFlag(Edges::Left)  ? ax - windowSize.width()
+		              : gravity.testFlag(Edges::Right) ? ax - 1
+		                                               : ax - windowSize.width() / 2;
+		return ex + 1;
+	};
+
+	auto calcEffectiveY = [&](Edges::Flags gravity, int ay) {
+		const auto ey = gravity.testFlag(Edges::Top)    ? ay - windowSize.height()
+		              : gravity.testFlag(Edges::Bottom) ? ay - 1
+		                                                : ay - windowSize.height() / 2;
+		return ey + 1;
+	};
+
+	auto effectiveX = calcEffectiveX(anchorGravity, anchorX);
+	auto effectiveY = calcEffectiveY(anchorGravity, anchorY);
+
+	if (screenGeometry.width() > 0 && screenGeometry.height() > 0) {
+		const qint64 screenLeft = screenGeometry.x();
+		const qint64 screenTop = screenGeometry.y();
+		const qint64 screenRight = screenLeft + screenGeometry.width();
+		const qint64 screenBottom = screenTop + screenGeometry.height();
+
+		auto calcRemainingWidth = [&](int ex) {
+			qint64 x = ex;
+			qint64 w = windowSize.width();
+			if (x < screenLeft) {
+				w -= screenLeft - x;
+				x = screenLeft;
+			}
+			if (x + w > screenRight) {
+				w = screenRight - x;
+			}
+			return QPair<int, qint64>(static_cast<int>(x), w);
+		};
+
+		auto calcRemainingHeight = [&](int ey) {
+			qint64 y = ey;
+			qint64 h = windowSize.height();
+			if (y < screenTop) {
+				h -= screenTop - y;
+				y = screenTop;
+			}
+			if (y + h > screenBottom) {
+				h = screenBottom - y;
+			}
+			return QPair<int, qint64>(static_cast<int>(y), h);
+		};
+
+		if (adjustment.testFlag(PopupAdjustment::FlipX)) {
+			const bool flip =
+			    (anchorGravity.testFlag(Edges::Left) && effectiveX < screenLeft)
+			    || (anchorGravity.testFlag(Edges::Right)
+			        && static_cast<qint64>(effectiveX) + windowSize.width() > screenRight);
+
+			if (flip) {
+				auto newAnchorGravity = anchorGravity ^ (Edges::Left | Edges::Right);
+
+				auto newAnchorX = anchorEdges.testFlags(Edges::Left)  ? anchorRectGeometry.right()
+				                : anchorEdges.testFlags(Edges::Right) ? anchorRectGeometry.left()
+				                                                      : anchorX;
+
+				auto newEffectiveX = calcEffectiveX(newAnchorGravity, newAnchorX);
+
+				// TODO IN HL: pick constraint monitor based on anchor rect position in window
+
+				// if the available width when flipped is more than the available width without flipping then flip
+				if (calcRemainingWidth(newEffectiveX).second > calcRemainingWidth(effectiveX).second) {
+					anchorGravity = newAnchorGravity;
+					effectiveX = newEffectiveX;
+				}
+			}
+		}
+
+		if (adjustment.testFlag(PopupAdjustment::FlipY)) {
+			const bool flip =
+			    (anchorGravity.testFlag(Edges::Top) && effectiveY < screenTop)
+			    || (anchorGravity.testFlag(Edges::Bottom)
+			        && static_cast<qint64>(effectiveY) + windowSize.height() > screenBottom);
+
+			if (flip) {
+				auto newAnchorGravity = anchorGravity ^ (Edges::Top | Edges::Bottom);
+
+				auto newAnchorY = anchorEdges.testFlags(Edges::Top)    ? anchorRectGeometry.bottom()
+				                : anchorEdges.testFlags(Edges::Bottom) ? anchorRectGeometry.top()
+				                                                       : anchorY;
+
+				auto newEffectiveY = calcEffectiveY(newAnchorGravity, newAnchorY);
+
+				// if the available height when flipped is more than the available height without flipping then flip
+				if (calcRemainingHeight(newEffectiveY).second > calcRemainingHeight(effectiveY).second) {
+					effectiveY = newEffectiveY;
+				}
+			}
+		}
+
+		// Slide order is important for the case where the window is too large to fit on screen.
+		if (adjustment.testFlag(PopupAdjustment::SlideX)) {
+			if (static_cast<qint64>(effectiveX) + windowSize.width() > screenRight) {
+				effectiveX = static_cast<int>(screenRight - windowSize.width());
+			}
+
+			effectiveX = std::max(effectiveX, static_cast<int>(screenLeft));
+		}
+
+		if (adjustment.testFlag(PopupAdjustment::SlideY)) {
+			if (static_cast<qint64>(effectiveY) + windowSize.height() > screenBottom) {
+				effectiveY = static_cast<int>(screenBottom - windowSize.height());
+			}
+
+			effectiveY = std::max(effectiveY, static_cast<int>(screenTop));
+		}
+
+		if (adjustment.testFlag(PopupAdjustment::ResizeX)) {
+			auto [newX, newWidth] = calcRemainingWidth(effectiveX);
+			effectiveX = newX;
+			width = static_cast<int>(std::max<qint64>(1, newWidth));
+		}
+
+		if (adjustment.testFlag(PopupAdjustment::ResizeY)) {
+			auto [newY, newHeight] = calcRemainingHeight(effectiveY);
+			effectiveY = newY;
+			height = static_cast<int>(std::max<qint64>(1, newHeight));
+		}
+	}
+
+	return {effectiveX, effectiveY, std::max(1, width), std::max(1, height)};
+}
+
 void PopupPositioner::reposition(PopupAnchor* anchor, QWindow* window, bool onlyIfDirty) {
 	auto* parentWindow = window->transientParent();
 	if (!parentWindow) {
@@ -220,153 +370,19 @@ void PopupPositioner::reposition(PopupAnchor* anchor, QWindow* window, bool only
 	if (onlyIfDirty && !anchor->isDirty()) return;
 	anchor->markClean();
 
-	auto adjustment = anchor->adjustment();
-	auto screenGeometry = parentWindow->screen()->geometry();
-	auto anchorRectGeometry = anchor->windowRect().translated(parentGeometry.topLeft());
+	auto* screen = parentWindow->screen();
+	if (!screen) screen = QGuiApplication::primaryScreen();
+	const auto screenGeometry = screen ? screen->geometry() : QRect();
+	const auto anchorRectGeometry = anchor->windowRect().translated(parentGeometry.topLeft());
 
-	auto anchorEdges = anchor->edges();
-	auto anchorGravity = anchor->gravity();
-
-	auto width = windowGeometry.width();
-	auto height = windowGeometry.height();
-
-	auto anchorX = anchorEdges.testFlag(Edges::Left)  ? anchorRectGeometry.left()
-	             : anchorEdges.testFlag(Edges::Right) ? anchorRectGeometry.right()
-	                                                  : anchorRectGeometry.center().x();
-
-	auto anchorY = anchorEdges.testFlag(Edges::Top)    ? anchorRectGeometry.top()
-	             : anchorEdges.testFlag(Edges::Bottom) ? anchorRectGeometry.bottom()
-	                                                   : anchorRectGeometry.center().y();
-
-	auto calcEffectiveX = [&](Edges::Flags anchorGravity, int anchorX) {
-		auto ex = anchorGravity.testFlag(Edges::Left)  ? anchorX - windowGeometry.width()
-		        : anchorGravity.testFlag(Edges::Right) ? anchorX - 1
-		                                               : anchorX - windowGeometry.width() / 2;
-
-		return ex + 1;
-	};
-
-	auto calcEffectiveY = [&](Edges::Flags anchorGravity, int anchorY) {
-		auto ey = anchorGravity.testFlag(Edges::Top)    ? anchorY - windowGeometry.height()
-		        : anchorGravity.testFlag(Edges::Bottom) ? anchorY - 1
-		                                                : anchorY - windowGeometry.height() / 2;
-
-		return ey + 1;
-	};
-
-	auto calcRemainingWidth = [&](int effectiveX) {
-		auto width = windowGeometry.width();
-		if (effectiveX < screenGeometry.left()) {
-			auto diff = screenGeometry.left() - effectiveX;
-			effectiveX = screenGeometry.left();
-			width -= diff;
-		}
-
-		auto effectiveX2 = effectiveX + width;
-		if (effectiveX2 > screenGeometry.right()) {
-			width -= effectiveX2 - screenGeometry.right() - 1;
-		}
-
-		return QPair<int, int>(effectiveX, width);
-	};
-
-	auto calcRemainingHeight = [&](int effectiveY) {
-		auto height = windowGeometry.height();
-		if (effectiveY < screenGeometry.left()) {
-			auto diff = screenGeometry.top() - effectiveY;
-			effectiveY = screenGeometry.top();
-			height -= diff;
-		}
-
-		auto effectiveY2 = effectiveY + height;
-		if (effectiveY2 > screenGeometry.bottom()) {
-			height -= effectiveY2 - screenGeometry.bottom() - 1;
-		}
-
-		return QPair<int, int>(effectiveY, height);
-	};
-
-	auto effectiveX = calcEffectiveX(anchorGravity, anchorX);
-	auto effectiveY = calcEffectiveY(anchorGravity, anchorY);
-
-	if (adjustment.testFlag(PopupAdjustment::FlipX)) {
-		const bool flip = (anchorGravity.testFlag(Edges::Left) && effectiveX < screenGeometry.left())
-		               || (anchorGravity.testFlag(Edges::Right)
-		                   && effectiveX + windowGeometry.width() > screenGeometry.right());
-
-		if (flip) {
-			auto newAnchorGravity = anchorGravity ^ (Edges::Left | Edges::Right);
-
-			auto newAnchorX = anchorEdges.testFlags(Edges::Left)  ? anchorRectGeometry.right()
-			                : anchorEdges.testFlags(Edges::Right) ? anchorRectGeometry.left()
-			                                                      : anchorX;
-
-			auto newEffectiveX = calcEffectiveX(newAnchorGravity, newAnchorX);
-
-			// TODO IN HL: pick constraint monitor based on anchor rect position in window
-
-			// if the available width when flipped is more than the available width without flipping then flip
-			if (calcRemainingWidth(newEffectiveX).second > calcRemainingWidth(effectiveX).second) {
-				anchorGravity = newAnchorGravity;
-				anchorX = newAnchorX;
-				effectiveX = newEffectiveX;
-			}
-		}
-	}
-
-	if (adjustment.testFlag(PopupAdjustment::FlipY)) {
-		const bool flip = (anchorGravity.testFlag(Edges::Top) && effectiveY < screenGeometry.top())
-		               || (anchorGravity.testFlag(Edges::Bottom)
-		                   && effectiveY + windowGeometry.height() > screenGeometry.bottom());
-
-		if (flip) {
-			auto newAnchorGravity = anchorGravity ^ (Edges::Top | Edges::Bottom);
-
-			auto newAnchorY = anchorEdges.testFlags(Edges::Top)    ? anchorRectGeometry.bottom()
-			                : anchorEdges.testFlags(Edges::Bottom) ? anchorRectGeometry.top()
-			                                                       : anchorY;
-
-			auto newEffectiveY = calcEffectiveY(newAnchorGravity, newAnchorY);
-
-			// if the available width when flipped is more than the available width without flipping then flip
-			if (calcRemainingHeight(newEffectiveY).second > calcRemainingHeight(effectiveY).second) {
-				anchorGravity = newAnchorGravity;
-				anchorY = newAnchorY;
-				effectiveY = newEffectiveY;
-			}
-		}
-	}
-
-	// Slide order is important for the case where the window is too large to fit on screen.
-	if (adjustment.testFlag(PopupAdjustment::SlideX)) {
-		if (effectiveX + windowGeometry.width() > screenGeometry.right()) {
-			effectiveX = screenGeometry.right() - windowGeometry.width() + 1;
-		}
-
-		effectiveX = std::max(effectiveX, screenGeometry.left());
-	}
-
-	if (adjustment.testFlag(PopupAdjustment::SlideY)) {
-		if (effectiveY + windowGeometry.height() > screenGeometry.bottom()) {
-			effectiveY = screenGeometry.bottom() - windowGeometry.height() + 1;
-		}
-
-		effectiveY = std::max(effectiveY, screenGeometry.top());
-	}
-
-	if (adjustment.testFlag(PopupAdjustment::ResizeX)) {
-		auto [newX, newWidth] = calcRemainingWidth(effectiveX);
-		effectiveX = newX;
-		width = newWidth;
-	}
-
-	if (adjustment.testFlag(PopupAdjustment::ResizeY)) {
-		auto [newY, newHeight] = calcRemainingHeight(effectiveY);
-		effectiveY = newY;
-		height = newHeight;
-	}
-
-	window->setGeometry({effectiveX, effectiveY, width, height});
+	window->setGeometry(computePopupRepositionGeometry(
+	    screenGeometry,
+	    anchorRectGeometry,
+	    windowGeometry.size(),
+	    anchor->edges(),
+	    anchor->gravity(),
+	    anchor->adjustment()
+	));
 }
 
 bool PopupPositioner::shouldRepositionOnMove() const { return true; }

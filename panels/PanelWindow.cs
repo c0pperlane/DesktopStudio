@@ -122,9 +122,11 @@ namespace DesktopStudio.Panels
             Locate(x,y);
             // The tray overflow fits its icons unless a width is set for it.
             if(name=="tray" && !Options.ContainsKey("width"))SizeToContent=SizeToContent.WidthAndHeight;
-            else Width=Math.Max(1,Math.Min(Number("width",PanelPreferences.DefaultWidth(name),260,880),work.Width*96.0/dpiX-16));
-            MaxHeight=Math.Min(Number("maxHeight",PanelPreferences.DefaultMaxHeight(name),240,1600),Math.Max(64,work.Height*96.0/dpiY-16));
-            Left=work.Left*96.0/dpiX;Top=work.Top*96.0/dpiY;
+            ApplyMonitorSizeBounds();
+            WindowStartupLocation=WindowStartupLocation.Manual;
+            uint pdx,pdy;
+            MonitorDpi(MonitorFromPoint(new NativePoint{x=0,y=0},1),out pdx,out pdy);
+            Left=work.Left*96.0/pdx;Top=work.Top*96.0/pdy;
             SourceInitialized+=delegate{
                 HwndSource.FromHwnd(new WindowInteropHelper(this).Handle).AddHook(OnMessage);Place();
             };
@@ -221,13 +223,23 @@ namespace DesktopStudio.Panels
             var hwnd=new WindowInteropHelper(this).Handle;
             if(hwnd!=IntPtr.Zero)SetWindowPos(hwnd,new IntPtr(-1),0,0,0,0,0x0001|0x0002|0x0010); // TOPMOST, no size/move/activate
         }
+        static void MonitorDpi(IntPtr monitor,out uint dx,out uint dy)
+        {
+            dx=dy=96;
+            try{uint a,b;if(GetDpiForMonitor(monitor,0,out a,out b)==0&&a>0&&b>0){dx=a;dy=b;}}catch(EntryPointNotFoundException){}
+        }
+        void ApplyMonitorSizeBounds()
+        {
+            if(PanelName!="tray" || Options.ContainsKey("width"))
+                Width=Math.Max(1,Math.Min(Number("width",PanelPreferences.DefaultWidth(PanelName),260,880),work.Width*96.0/dpiX-16));
+            MaxHeight=Math.Min(Number("maxHeight",PanelPreferences.DefaultMaxHeight(PanelName),240,1600),Math.Max(64,work.Height*96.0/dpiY-16));
+        }
         void Locate(int x,int y)
         {
             anchorX=x;anchorY=y;
             var screen=Forms.Screen.FromPoint(new System.Drawing.Point(x,y));
             work=ClearOfBars(screen.WorkingArea,screen.Bounds,CustomBars());
-            dpiX=dpiY=96;
-            try{uint a,b;if(GetDpiForMonitor(MonitorFromPoint(new NativePoint{x=x,y=y},2),0,out a,out b)==0&&a>0&&b>0){dpiX=a;dpiY=b;}}catch(EntryPointNotFoundException){}
+            MonitorDpi(MonitorFromPoint(new NativePoint{x=x,y=y},2),out dpiX,out dpiY);
         }
         // Desktop Studio's bars usually reserve no space, so Windows' work area still runs under the
         // top bar and the dock. A panel opened from the dock would then grow up to the very top of the
@@ -274,8 +286,11 @@ namespace DesktopStudio.Panels
         {
             IntPtr hwnd=new WindowInteropHelper(this).Handle;NativeRect r;if(hwnd==IntPtr.Zero||!GetWindowRect(hwnd,out r))return;
             int gap=(int)Math.Round(Number("gap",8,0,64)*dpiX/96.0),w=r.right-r.left,h=r.bottom-r.top;
-            // Prefer WPF's laid-out size: the window rectangle can still hold the previous size.
-            if(ActualHeight>0){h=Math.Max(h,(int)Math.Round(ActualHeight*dpiY/96.0));w=Math.Max(w,(int)Math.Round(ActualWidth*dpiX/96.0));}
+            // Size from WPF's laid-out DIPs at the target monitor's DPI rather than keeping stale pixel bounds.
+            if(ActualWidth>0)w=(int)Math.Round(ActualWidth*dpiX/96.0);
+            if(ActualHeight>0)h=(int)Math.Round(ActualHeight*dpiY/96.0);
+            if(work.Width>0)w=Math.Min(w,work.Width);
+            if(work.Height>0)h=Math.Min(h,work.Height);
             int dx=(int)Math.Round(Number("offsetX",0,-800,800)*dpiX/96.0),dy=(int)Math.Round(Number("offsetY",0,-800,800)*dpiY/96.0);
             string align=Str(Options,"align","center");
             int left;
@@ -309,6 +324,17 @@ namespace DesktopStudio.Panels
                 dismissedAt=0;
                 ShowAt(wp.ToInt32(),lp.ToInt32());
             }
+            if(msg==0x02E0){
+                int newDpiX=(int)(wp.ToInt64() & 0xFFFF);
+                int newDpiY=(int)((wp.ToInt64() >> 16) & 0xFFFF);
+                if(newDpiX>0)dpiX=(uint)newDpiX;
+                if(newDpiY>0)dpiY=(uint)newDpiY;
+                var screen=Forms.Screen.FromPoint(new System.Drawing.Point(anchorX,anchorY));
+                work=ClearOfBars(screen.WorkingArea,screen.Bounds,CustomBars());
+                ApplyMonitorSizeBounds();
+                Place();
+                Dispatcher.BeginInvoke((Action)Place,DispatcherPriority.Loaded);
+            }
             // Windows' transparency, colour or theme settings changed: repaint the material now.
             if(msg==0x001A || msg==0x031A || msg==0x0320){
                 SystemLook.Forget();
@@ -320,9 +346,9 @@ namespace DesktopStudio.Panels
         {
             Locate(x,y);
             // The display (or the bars on it) may differ from when this resident panel was made.
-            MaxHeight=Math.Min(Number("maxHeight",PanelPreferences.DefaultMaxHeight(PanelName),240,1600),Math.Max(64,work.Height*96.0/dpiY-16));
+            ApplyMonitorSizeBounds();
             if(Showing!=null)Showing();
-            Show();Place();StayOnTop();ClaimForeground();Reveal();
+            Place();Show();Place();StayOnTop();ClaimForeground();Reveal();
         }
         // The panel fades in from its anchor, then its sections follow one after another.
         internal void Reveal()

@@ -48,6 +48,7 @@ public:
 		int edge = -1;
 		int thickness = 0;
 		QRect monitor;
+		RECT granted {};
 		int offsetPx = 0; // granted offset from the monitor edge, physical px
 	} appbar;
 
@@ -126,7 +127,9 @@ private slots:
 	void onBackingVisibleChanged();
 	void pollMask();
 	void flushDebouncedAppBar();
+	void onAppBarPosChangedDebounced();
 	void onExplorerRestarted();
+	void onTrackedScreenDestroyed(QObject* screen);
 
 private:
 	void updateScreen();
@@ -155,8 +158,11 @@ private:
 	bool mTransparentForInput = false;
 	HWND mPinnedHwnd = nullptr;
 	HWND mLastZOrderInsert = nullptr;
+	HWND mAppBarHwnd = nullptr;
+	bool mDestroyingWindow = false;
 	QTimer maskTimer;
 	QTimer mAppBarDebounceTimer;
+	QTimer mAppBarPosChangedTimer;
 	int mPendingAppBarEdge = -1;
 	int mPendingAppBarThickness = -1;
 	bool focusWanted = false;

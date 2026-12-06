@@ -1,6 +1,10 @@
 #include "gamemode.hpp"
 
+#include <algorithm>
 #include <atomic>
+#include <mutex>
+#include <set>
+#include <vector>
 
 #include <qcoreapplication.h>
 #include <qdir.h>
@@ -36,6 +40,24 @@ const char* kindName(Kind k) {
 	return "none";
 }
 
+namespace {
+
+bool isShellSurface(const QString& winClass, const QString& exeBase) {
+	// The desktop, the taskbar and the shell's own full-screen surfaces (Alt+Tab, Task View, Start,
+	// search, the Windows lock screen).
+	static const QStringList shellClasses {"Progman", "WorkerW", "Shell_TrayWnd", "Shell_SecondaryTrayWnd",
+	                                       "XamlExplorerHostIslandWindow", "MultitaskingViewFrame", "ForegroundStaging",
+	                                       "Windows.UI.Core.CoreWindow", "TaskListThumbnailWnd", "LockScreenBackstopFrame"};
+	static const QStringList shellApps {"startmenuexperiencehost", "searchhost", "searchapp", "shellexperiencehost", "lockapp", "logonui"};
+	return shellClasses.contains(winClass) || shellApps.contains(exeBase);
+}
+
+bool rectCovers(const RECT& r, const RECT& m) {
+	return m.right > m.left && m.bottom > m.top && r.left <= m.left && r.top <= m.top && r.right >= m.right && r.bottom >= m.bottom;
+}
+
+} // namespace
+
 Kind classify(const WindowDesc& w, QString* why) {
 	auto no = [&](const char* reason) {
 		if (why) *why = QString::fromLatin1(reason);
@@ -44,14 +66,7 @@ Kind classify(const WindowDesc& w, QString* why) {
 	if (!w.exists) return no("no foreground window");
 	if (w.ownProcess) return no("a QmlHost window");
 	if (w.desktopStudio) return no("a Desktop Studio window");
-	// The desktop, the taskbar and the shell's own full-screen surfaces (Alt+Tab, Task View, Start,
-	// search, the Windows lock screen).
-	static const QStringList shellClasses {"Progman", "WorkerW", "Shell_TrayWnd", "Shell_SecondaryTrayWnd",
-	                                       "XamlExplorerHostIslandWindow", "MultitaskingViewFrame", "ForegroundStaging",
-	                                       "Windows.UI.Core.CoreWindow", "TaskListThumbnailWnd", "LockScreenBackstopFrame"};
-	static const QStringList shellApps {"startmenuexperiencehost", "searchhost", "searchapp", "shellexperiencehost", "lockapp", "logonui"};
-	if (shellClasses.contains(w.winClass)) return no("the desktop or a Windows shell surface");
-	if (shellApps.contains(w.exeBase)) return no("a Windows shell surface");
+	if (isShellSurface(w.winClass, w.exeBase)) return no("a Windows shell surface");
 	if (!w.visible || w.minimized || w.cloaked) return no("not visible");
 	if (w.quns == QunsD3DFullScreen) {
 		if (why) *why = "Windows reports an exclusive D3D full-screen app";
@@ -116,6 +131,8 @@ namespace {
 
 std::atomic<unsigned long long> gMonitor {0}; // NOLINT
 std::atomic<bool> gPaused {false};            // NOLINT
+std::mutex gMonitorsMutex;                    // NOLINT
+std::set<HMONITOR> gFullscreenMonitors;       // NOLINT
 
 QString exeOf(HWND h, DWORD* pidOut) {
 	DWORD pid = 0;
@@ -160,7 +177,9 @@ public:
 		this->fgHook = this->locHook = nullptr;
 		this->poll.stop();
 		this->manifestTimer.stop();
-		this->publish(this->machine.setEnabled(false), "QmlHost is stopping");
+		const bool hadMonitors = !this->lastMonitors.empty();
+		this->lastMonitors.clear();
+		this->publish(this->machine.setEnabled(false), hadMonitors, {}, "QmlHost is stopping");
 		gWatcher = nullptr;
 	}
 
@@ -201,10 +220,45 @@ private:
 			return;
 		}
 		qCInfo(logGame).noquote() << "shell.json \"gameMode\" is now" << (on ? "true" : "false");
-		this->publish(this->machine.setEnabled(on), on ? "game mode turned on" : "game mode turned off");
+		const auto change = this->machine.setEnabled(on);
+		if (!on) {
+			const bool hadMonitors = !this->lastMonitors.empty();
+			this->lastMonitors.clear();
+			this->publish(change, hadMonitors, {}, "game mode turned off");
+		} else {
+			this->publish(change, false, this->lastMonitors, "game mode turned on");
+			this->evaluate();
+		}
 	}
 
 	void evaluate() {
+		struct MonitorEntry {
+			HMONITOR mon = nullptr;
+			RECT rc {};
+			bool isPrimary = false;
+			bool blocked = false;
+			bool covered = false;
+		};
+		std::vector<MonitorEntry> monitors;
+		EnumDisplayMonitors(
+		    nullptr,
+		    nullptr,
+		    [](HMONITOR mon, HDC, LPRECT, LPARAM lp) -> BOOL {
+			    MONITORINFO mi {};
+			    mi.cbSize = sizeof(mi);
+			    if (GetMonitorInfoW(mon, &mi)) {
+				    auto* list = reinterpret_cast<std::vector<MonitorEntry>*>(lp);
+				    list->push_back({mon, mi.rcMonitor, (mi.dwFlags & MONITORINFOF_PRIMARY) != 0, false, false});
+			    }
+			    return TRUE;
+		    },
+		    reinterpret_cast<LPARAM>(&monitors)
+		);
+
+		int rawQuns = QunsOther;
+		QUERY_USER_NOTIFICATION_STATE q {};
+		if (SUCCEEDED(SHQueryUserNotificationState(&q))) rawQuns = static_cast<int>(q);
+
 		HWND fg = GetForegroundWindow();
 		WindowDesc d;
 		d.exists = fg != nullptr && IsWindow(fg);
@@ -233,27 +287,135 @@ private:
 			MONITORINFO mi {};
 			mi.cbSize = sizeof(mi);
 			if (mon && GetMonitorInfoW(mon, &mi)) d.monitor = {mi.rcMonitor.left, mi.rcMonitor.top, mi.rcMonitor.right, mi.rcMonitor.bottom};
-			QUERY_USER_NOTIFICATION_STATE q {};
-			if (SUCCEEDED(SHQueryUserNotificationState(&q))) d.quns = static_cast<int>(q);
+			// SHQueryUserNotificationState is system-wide: only pass QunsD3DFullScreen when fg covers its monitor
+			// so a non-covering foreground window on Monitor 2 is not misclassified while Monitor 1 runs D3D.
+			const bool fgCovers = mon && rectCovers(r, mi.rcMonitor);
+			d.quns = (rawQuns == QunsD3DFullScreen && !fgCovers) ? QunsOther : rawQuns;
 		}
 		QString why;
 		auto kind = classify(d, &why);
 		// The shell's own lock screen is in front of everything (its surfaces are ours anyway).
 		if (sessionLockEngaged()) kind = Kind::None;
 		auto change = this->machine.feed(kind, reinterpret_cast<unsigned long long>(fg), reinterpret_cast<unsigned long long>(mon));
-		if (!change.changed) return;
+
+		std::set<HMONITOR> newMonitors;
+		if (this->machine.enabled() && !sessionLockEngaged() && !monitors.empty()) {
+			struct ScanCtx {
+				std::vector<MonitorEntry>* monitors;
+				int rawQuns;
+				DWORD selfPid;
+				QString appDir;
+			} ctx {&monitors, rawQuns, GetCurrentProcessId(), QCoreApplication::applicationDirPath()};
+
+			EnumWindows(
+			    [](HWND h, LPARAM lp) -> BOOL {
+				    auto* c = reinterpret_cast<ScanCtx*>(lp);
+				    if (!IsWindowVisible(h) || IsIconic(h)) return TRUE;
+				    RECT r {};
+				    if (!GetWindowRect(h, &r) || r.right <= r.left || r.bottom <= r.top) return TRUE;
+
+				    bool anyOverlap = false;
+				    for (const auto& m: *c->monitors) {
+					    if (m.covered || m.blocked) continue;
+					    if (r.left < m.rc.right && r.right > m.rc.left && r.top < m.rc.bottom && r.bottom > m.rc.top) {
+						    anyOverlap = true;
+						    break;
+					    }
+				    }
+				    if (!anyOverlap) return TRUE;
+
+				    DWORD cloaked = 0;
+				    if (SUCCEEDED(DwmGetWindowAttribute(h, DWMWA_CLOAKED, &cloaked, sizeof(cloaked))) && cloaked != 0) return TRUE;
+
+				    DWORD pid = 0;
+				    const QString winExe = exeOf(h, &pid);
+				    if (pid == c->selfPid) return TRUE;
+				    if (wm::isDesktopStudioExe(winExe, c->appDir)) return TRUE;
+
+				    wchar_t cls[256] {};
+				    GetClassNameW(h, cls, 256);
+				    const QString winClass = QString::fromWCharArray(cls);
+				    const QString exeBase = QFileInfo(winExe).completeBaseName().toLower();
+				    if (isShellSurface(winClass, exeBase)) return TRUE;
+
+				    const unsigned style = static_cast<unsigned>(GetWindowLongW(h, GWL_STYLE));
+				    const unsigned exStyle = static_cast<unsigned>(GetWindowLongW(h, GWL_EXSTYLE));
+				    const bool zoomed = IsZoomed(h) != FALSE;
+
+				    for (auto& m: *c->monitors) {
+					    if (m.covered || m.blocked) continue;
+					    if (!(r.left < m.rc.right && r.right > m.rc.left && r.top < m.rc.bottom && r.bottom > m.rc.top)) continue;
+					    if (rectCovers(r, m.rc)) {
+						    WindowDesc wd;
+						    wd.exists = true;
+						    wd.visible = true;
+						    wd.minimized = false;
+						    wd.maximized = zoomed;
+						    wd.cloaked = false;
+						    wd.ownProcess = false;
+						    wd.desktopStudio = false;
+						    wd.winClass = winClass;
+						    wd.exeBase = exeBase;
+						    wd.style = style;
+						    wd.exStyle = exStyle;
+						    wd.rect = {r.left, r.top, r.right, r.bottom};
+						    wd.monitor = {m.rc.left, m.rc.top, m.rc.right, m.rc.bottom};
+						    wd.quns = c->rawQuns;
+						    if (classify(wd) != Kind::None) {
+							    m.covered = true;
+						    } else if (!(exStyle & (WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT))) {
+							    m.blocked = true;
+						    }
+					    } else if (!(exStyle & (WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW))) {
+						    m.blocked = true;
+					    }
+				    }
+
+				    for (const auto& m: *c->monitors) {
+					    if (!m.covered && !m.blocked) return TRUE;
+				    }
+				    return FALSE;
+			    },
+			    reinterpret_cast<LPARAM>(&ctx)
+			);
+
+			for (const auto& m: monitors) {
+				if (m.covered) newMonitors.insert(m.mon);
+			}
+		}
+
+		const bool monitorsChanged = newMonitors != this->lastMonitors;
+		if (!change.changed && !monitorsChanged) return;
+		this->lastMonitors = newMonitors;
+
 		wchar_t title[128] {};
 		if (fg) GetWindowTextW(fg, title, 128);
 		QString what = kind != Kind::None
 		                 ? QString("%1 \"%2\" (%3) on %4x%5 monitor").arg(QString::fromLatin1(kindName(kind)), QString::fromWCharArray(title), QFileInfo(exe).fileName())
 		                       .arg(d.monitor.right - d.monitor.left).arg(d.monitor.bottom - d.monitor.top)
 		                 : "foreground: " + (d.exists ? QString("\"%1\" (%2), %3").arg(QString::fromWCharArray(title), QFileInfo(exe).fileName(), why) : why);
-		this->publish(change, what);
+		this->publish(change, monitorsChanged, newMonitors, what);
 	}
 
-	void publish(const Machine::Change& c, const QString& what) {
-		if (!c.changed) return;
+	void publish(const Machine::Change& c, bool monitorsChanged, const std::set<HMONITOR>& newMonitors, const QString& what) {
+		if (!c.changed && !monitorsChanged) return;
+		{
+			std::lock_guard lock(gMonitorsMutex);
+			gFullscreenMonitors = newMonitors;
+		}
 		auto monitor = this->machine.monitor();
+		if (monitor == 0 && !newMonitors.empty()) {
+			HMONITOR chosen = *newMonitors.begin();
+			for (auto* m: newMonitors) {
+				MONITORINFO mi {};
+				mi.cbSize = sizeof(mi);
+				if (GetMonitorInfoW(m, &mi) && (mi.dwFlags & MONITORINFOF_PRIMARY) != 0) {
+					chosen = m;
+					break;
+				}
+			}
+			monitor = reinterpret_cast<unsigned long long>(chosen);
+		}
 		gMonitor = monitor;
 		bool paused = this->machine.shortcutsPaused();
 		bool wasPaused = gPaused.exchange(paused);
@@ -263,12 +425,14 @@ private:
 		if (auto* app = QCoreApplication::instance()) app->setProperty("_dsGameMode", this->machine.active());
 		if (c.entered) qCInfo(logGame).noquote() << "game mode: on -" << what << QString("- %1 bar window(s) lowered, shortcuts paused").arg(lowered);
 		else if (c.left) qCInfo(logGame).noquote() << "game mode: off -" << what << "- bars and shortcuts restored";
-		else qCInfo(logGame).noquote() << "game mode: now" << what << QString("- %1 bar window(s) lowered").arg(lowered);
+		else if (c.changed) qCInfo(logGame).noquote() << "game mode: now" << what << QString("- %1 bar window(s) lowered").arg(lowered);
+		else if (monitorsChanged) qCDebug(logGame).noquote() << "game mode monitors updated:" << newMonitors.size() << "fullscreen monitor(s)," << lowered << "bar window(s) lowered";
 	}
 
 	static inline Watcher* gWatcher = nullptr; // NOLINT
 	QString shellDir;
 	Machine machine;
+	std::set<HMONITOR> lastMonitors;
 	QTimer debounce;
 	QTimer poll;
 	QTimer manifestTimer;
@@ -280,6 +444,13 @@ private:
 } // namespace
 
 unsigned long long fullscreenMonitor() { return gMonitor.load(); }
+
+bool isMonitorFullscreen(HMONITOR mon) {
+	if (mon == nullptr) return false;
+	std::lock_guard lock(gMonitorsMutex);
+	return gFullscreenMonitors.contains(mon);
+}
+
 bool shortcutsPaused() { return gPaused.load(); }
 
 void start(const QString& shellDir) {

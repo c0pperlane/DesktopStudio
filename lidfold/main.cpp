@@ -180,8 +180,17 @@ int render(int argc, wchar_t **argv)
     std::vector<std::string> log;
     Panel panel;
     bool desktop = hasArg(argc, argv, L"--desktop");
-    if (desktop && findPanel(panel, &log))
+    if (desktop)
+    {
+        if (!findPanel(panel, &log))
+        {
+            log.push_back("display: no active built-in panel found");
+            for (auto &l : log)
+                say("%s\n", l.c_str());
+            return 1;
+        }
         w = UINT(panel.rect.right - panel.rect.left), h = UINT(panel.rect.bottom - panel.rect.top);
+    }
     Renderer r;
     if (!r.init(desktop ? panel.adapter.Get() : nullptr, &log))
     {
@@ -413,6 +422,27 @@ int selfTest()
             check(recovered, "renderer releases GPU handles and recovers cleanly after device reset");
         }
     }
+    {
+        check(isInternalTechnology(DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INTERNAL) &&
+                  isInternalTechnology(DISPLAYCONFIG_OUTPUT_TECHNOLOGY_DISPLAYPORT_EMBEDDED) &&
+                  isInternalTechnology(DISPLAYCONFIG_OUTPUT_TECHNOLOGY_UDI_EMBEDDED) &&
+                  isInternalTechnology(DISPLAYCONFIG_OUTPUT_TECHNOLOGY_LVDS) &&
+                  !isInternalTechnology(DISPLAYCONFIG_OUTPUT_TECHNOLOGY_HDMI) &&
+                  !isInternalTechnology(DISPLAYCONFIG_OUTPUT_TECHNOLOGY_DISPLAYPORT_EXTERNAL),
+              "internal output technologies include eDP/UDI/LVDS and exclude external outputs");
+        Panel external;
+        external.rect = {0, 0, 1920, 1080};
+        external.internal = false;
+        check(!canFoldPanel(external, 0.8), "external-only display (!panel.internal) never activates fold");
+        Panel internal;
+        internal.rect = {0, 0, 1920, 1080};
+        internal.internal = true;
+        check(canFoldPanel(internal, 0.8) && !canFoldPanel(internal, 0.0),
+              "active internal panel activates fold only when progress > 0");
+        Panel detected;
+        check(!findPanel(detected) || detected.internal,
+              "findPanel returns only an active internal display");
+    }
     say("%s\n", failures ? "SELF-TEST FAILED" : "SELF-TEST PASSED");
     return failures ? 1 : 0;
 }
@@ -541,8 +571,22 @@ int run(bool demo, const Owner &owner)
     Overlay overlay;
     Capture capture;
     Live live;
-    if (!findPanel(panel, &log) || !r.init(panel.adapter.Get(), &log, false) ||
-        !overlay.create(r, panel.rect, overlayProc, &live, &log))
+    bool hasInternalPanel = findPanel(panel, &log) && panel.internal;
+    if (demo && !hasInternalPanel)
+    {
+        log.push_back("no active built-in panel; skipping demo");
+        appendLog(dir, log);
+        return 0;
+    }
+    bool ready = false;
+    if (hasInternalPanel)
+        ready = r.init(panel.adapter.Get(), &log, false) && overlay.create(r, panel.rect, overlayProc, &live, &log);
+    else
+    {
+        log.push_back("no active built-in panel; waiting for display change");
+        ready = overlay.createWindow(RECT{0, 0, 1, 1}, overlayProc, &live, &log);
+    }
+    if (!ready)
     {
         log.push_back("can't draw the fold on this system; exiting");
         appendLog(dir, log);
@@ -587,27 +631,29 @@ int run(bool demo, const Owner &owner)
             live.quit = true;
         double t = now(), dt = std::min(0.1, t - last);
         last = t;
-        if (live.gpuResetNeeded || r.deviceLost() || live.displayChanged)
+        if (live.gpuResetNeeded || (hasInternalPanel && r.deviceLost()) || live.displayChanged)
         {
-            const bool forceRebind = live.gpuResetNeeded || r.deviceLost();
+            const bool forceRebind = live.gpuResetNeeded || (hasInternalPanel && r.deviceLost());
             live.gpuResetNeeded = false;
             live.displayChanged = false;
             Panel next;
-            if (findPanel(next))
+            if (findPanel(next) && next.internal)
             {
+                const bool wasMissing = !hasInternalPanel || !overlay.attached() || r.deviceLost();
                 DXGI_ADAPTER_DESC1 nd{};
                 const bool haveDesc = next.adapter && SUCCEEDED(next.adapter->GetDesc1(&nd));
                 const bool adapterChanged = haveDesc &&
                                             (nd.AdapterLuid.LowPart != r.adapterLuid.LowPart ||
                                              nd.AdapterLuid.HighPart != r.adapterLuid.HighPart);
+                hasInternalPanel = true;
                 panel = next;
-                if (forceRebind || adapterChanged)
+                if (forceRebind || adapterChanged || wasMissing)
                 {
                     overlay.show(false);
                     capture.stop();
                     overlay.detachDevice();
                     r.close();
-                    if (r.init(forceRebind ? nullptr : panel.adapter.Get(), &log, false))
+                    if (r.init(panel.adapter.Get(), &log, false))
                         overlay.reattach(r, panel.rect, &log);
                 }
                 else
@@ -616,6 +662,15 @@ int run(bool demo, const Owner &owner)
                     if (capture.mode != Capture::None)
                         capture.start(r, panel);
                 }
+            }
+            else
+            {
+                hasInternalPanel = false;
+                panel = Panel{};
+                overlay.show(false);
+                capture.stop();
+                overlay.detachDevice();
+                r.close();
             }
         }
         double p = 0;
@@ -666,7 +721,7 @@ int run(bool demo, const Owner &owner)
             appendLog(dir, log);
             log.clear();
         }
-        if (p > 0.001)
+        if (hasInternalPanel && canFoldPanel(panel, p) && overlay.attached())
         {
             if (!overlay.visible)
             {
@@ -690,7 +745,7 @@ int run(bool demo, const Owner &owner)
                 p = 0;
             }
         }
-        if (p <= 0.001 && overlay.visible)
+        if ((!hasInternalPanel || !canFoldPanel(panel, p)) && (overlay.visible || capture.mode != Capture::None || r.hasSource))
         {
             overlay.show(false);
             capture.stop();

@@ -51,12 +51,12 @@ namespace DesktopStudio
             window=w;contour=shape;updatePaint=repaint;
             w.SourceInitialized+=delegate{
                 source=HwndSource.FromHwnd(new WindowInteropHelper(w).Handle);
-                source.AddHook(OnMessage);Apply();
+                if(source!=null){source.AddHook(OnMessage);Apply();}
             };
             w.Loaded+=delegate{UpdateRegion();};
             w.SizeChanged+=delegate{UpdateRegion();};
             w.StateChanged+=delegate{UpdateRegion();};
-            w.DpiChanged+=delegate{w.Dispatcher.BeginInvoke((Action)UpdateRegion);};
+            w.DpiChanged+=delegate{UpdateRegion();};
             w.Closed+=delegate{
                 backdrop.Close();
                 if(source!=null && !source.IsDisposed)source.RemoveHook(OnMessage);
@@ -73,18 +73,31 @@ namespace DesktopStudio
                 transparencyEnabled=null;
                 window.Dispatcher.BeginInvoke((Action)delegate{if(source!=null){updatePaint();UpdateRegion();}});
             }
+            if(msg==0x02E0){ // WM_DPICHANGED
+                long raw=wp.ToInt64();
+                int dx=(int)(raw&0xFFFF),dy=(int)((raw>>16)&0xFFFF);
+                if(dx>0 && dy>0)Apply(true,new Matrix(dx/96.0,0,0,dy/96.0,0,0));
+                else UpdateRegion();
+            }
             if(msg==0x0047 && BlurActive)backdrop.Follow(hwnd); // WM_WINDOWPOSCHANGED
             return IntPtr.Zero;
         }
         internal void UpdateRegion(){Apply(true);}
-        void Apply(bool geometryChanged=false)
+        void Apply(bool geometryChanged=false,Matrix? scaleOverride=null)
         {
             if(source==null || source.IsDisposed)return;
             bool requested=blur && opacity<100 && WindowsBlurEnabled();
             if(!requested){
                 backdrop.Close();BlurActive=false;
             }else if(geometryChanged || !BlurActive){
-                var scale=source.CompositionTarget.TransformToDevice;
+                Matrix scale;
+                if(scaleOverride.HasValue){
+                    scale=scaleOverride.Value;
+                }else{
+                    var target=source.CompositionTarget;
+                    if(target==null)return;
+                    scale=target.TransformToDevice;
+                }
                 BlurActive=backdrop.Apply(source.Handle,Interior(contour(),scale),scale);
             }
         }

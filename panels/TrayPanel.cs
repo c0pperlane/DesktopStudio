@@ -226,10 +226,15 @@ namespace DesktopStudio.Panels
                 var hwnd=new System.Windows.Interop.WindowInteropHelper(this).Handle;
                 if(hwnd==IntPtr.Zero)return;
                 var at=Forms.Cursor.Position;
-                double scale=System.Windows.Media.VisualTreeHelper.GetDpi(this).DpiScaleX;
-                int half=(int)Math.Round(14*scale);
-                SetWindowPos(hwnd,new IntPtr(-1),at.X-half,at.Y-half,0,0,0x0001|0x0010);
+                uint dx=96,dy=96;
+                try{uint a,b;if(GetDpiForMonitor(MonitorFromPoint(new NativePoint{x=at.X,y=at.Y},2),0,out a,out b)==0&&a>0&&b>0){dx=a;dy=b;}}
+                catch(EntryPointNotFoundException){var d=System.Windows.Media.VisualTreeHelper.GetDpi(this);dx=(uint)Math.Round(d.DpiScaleX*96);dy=(uint)Math.Round(d.DpiScaleY*96);}
+                int halfX=(int)Math.Round(14*dx/96.0),halfY=(int)Math.Round(14*dy/96.0);
+                SetWindowPos(hwnd,new IntPtr(-1),at.X-halfX,at.Y-halfY,0,0,0x0001|0x0010);
             }
+            [StructLayout(LayoutKind.Sequential)] struct NativePoint{public int x,y;}
+            [DllImport("user32.dll")] static extern IntPtr MonitorFromPoint(NativePoint p,uint flags);
+            [DllImport("shcore.dll")] static extern int GetDpiForMonitor(IntPtr m,int mode,out uint x,out uint y);
             [DllImport("user32.dll")] static extern int GetWindowLong(IntPtr hwnd,int index);
             [DllImport("user32.dll")] static extern int SetWindowLong(IntPtr hwnd,int index,int value);
             [DllImport("user32.dll")] static extern bool SetWindowPos(IntPtr hwnd,IntPtr after,int x,int y,int w,int h,uint flags);

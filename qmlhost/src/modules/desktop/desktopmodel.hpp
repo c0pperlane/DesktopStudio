@@ -26,6 +26,8 @@
 
 #include "workspaces.hpp"
 
+class QScreen;
+
 namespace qmlhost::desktop {
 
 struct WindowInfo {
@@ -53,6 +55,8 @@ struct MonitorInfo {
 	QString description; // real device name (\\.\DISPLAY1)
 	QRect geometry;
 	qreal scale = 1;
+	QRect physicalGeometry;
+	qreal refreshRate = 60.0;
 	bool operator==(const MonitorInfo& o) const = default;
 };
 
@@ -70,6 +74,7 @@ public:
 	[[nodiscard]] quintptr activeWindow() const { return this->mActive; }
 	[[nodiscard]] const QList<MonitorInfo>& monitors() const { return this->mMonitors; }
 	[[nodiscard]] int focusedMonitor() const { return this->mFocusedMonitor; } // monitor id
+	void setFocusedMonitor(int id);
 	[[nodiscard]] QString backendKind() const;
 	[[nodiscard]] QString backendStatus() const { return this->mStatus; }
 	[[nodiscard]] bool isFake() const { return this->mFake; }
@@ -120,6 +125,8 @@ private:
 	bool readWindow(quintptr hwnd, WindowInfo& out);
 	void updateActive(quintptr hwnd);
 	void updateFocusedMonitor();
+	void watchScreen(QScreen* s);
+	void onScreenChanged();
 	[[nodiscard]] bool actionsAllowed(const char* what) const;
 	[[nodiscard]] QString workspaceName(int id) const;
 	int monitorIdFor(quintptr hwnd, QString* alias) const;
@@ -146,6 +153,7 @@ public:
 	// WinEvent hook / broadcast window entries (GUI thread).
 	void handleWinEvent(unsigned long event, quintptr hwnd) { this->onWinEvent(event, hwnd); }
 	void handleTaskbarCreated() { this->onTaskbarCreated(); }
+	void handleDisplayChange() { this->onScreenChanged(); }
 };
 
 } // namespace qmlhost::desktop

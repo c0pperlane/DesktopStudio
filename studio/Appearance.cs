@@ -296,7 +296,7 @@ namespace DesktopStudio
             button.Click+=delegate{
                 using(var dialog=new Forms.ColorDialog{FullOpen=true,Color=System.Drawing.ColorTranslator.FromHtml(hex)}){
                     var owner=new Forms.NativeWindow();
-                    owner.AssignHandle(new System.Windows.Interop.WindowInteropHelper(window).Handle);
+                    owner.AssignHandle(ActiveWindowHandle);
                     try{
                         if(dialog.ShowDialog(owner)!=Forms.DialogResult.OK)return;
                         var c=dialog.Color;var next=String.Format("#{0:X2}{1:X2}{2:X2}",c.R,c.G,c.B);

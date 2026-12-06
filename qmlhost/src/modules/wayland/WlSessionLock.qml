@@ -34,33 +34,45 @@ QtObject {
 
 	property bool _sawWindowsLock: false
 	property string _mode: "shell"
+	property var _surfaceEntries: []
 
-	function _createSurface(screen): QtObject {
+	function _createSurface(screen, showNow): QtObject {
 		if (!root.surface)
 			return null;
 		const window = root.surface.createObject(root, { screen: screen });
 		if (!window)
 			return null;
 		SessionLockHost.prepareSurface(window);
-		window.visible = true;
+		if (showNow !== false)
+			window.visible = true;
 		return window;
 	}
 
 	function _lock(): void {
 		root._mode = SessionLockHost.lockMode();
+		const entries = [];
 		const created = [];
 		for (const screen of Quickshell.screens) {
-			const window = root._createSurface(screen);
-			if (window)
+			const window = root._createSurface(screen, false);
+			if (window) {
+				entries.push({ window: window, screen: screen });
 				created.push(window);
+			}
 		}
+		root._surfaceEntries = entries;
 		root.surfaces = created;
 		root._sawWindowsLock = false;
 		if (root._mode === "windows") {
+			for (const window of created)
+				window.visible = true;
 			if (StubHost.lockWorkStation())
 				root._poll.start();
 		} else {
+			// Arm SessionLockHost before showing surfaces so demotedForFullscreen() and
+			// capture exclusion see sessionLockEngaged() === true on first show.
 			SessionLockHost.engage(created);
+			for (const window of created)
+				window.visible = true;
 		}
 	}
 
@@ -72,6 +84,7 @@ QtObject {
 		const old = [];
 		for (let i = 0; i < root.surfaces.length; i++)
 			old.push(root.surfaces[i]);
+		root._surfaceEntries = [];
 		root.surfaces = [];
 		for (const window of old) {
 			if (!window)
@@ -87,26 +100,32 @@ QtObject {
 	function _syncScreens(): void {
 		if (!root.locked)
 			return;
+		const keptEntries = [];
 		const kept = [];
-		const current = [];
-		for (let i = 0; i < root.surfaces.length; i++)
-			current.push(root.surfaces[i]);
-		for (const window of current) {
-			if (window && Quickshell.screens.indexOf(window.screen) >= 0)
+		const current = root._surfaceEntries ? root._surfaceEntries.slice() : [];
+		for (const entry of current) {
+			const window = entry ? entry.window : null;
+			const origScreen = entry ? entry.screen : null;
+			if (window && origScreen && Quickshell.screens.indexOf(origScreen) >= 0) {
+				keptEntries.push(entry);
 				kept.push(window);
-			else if (window)
+			} else if (window) {
+				window.visible = false;
 				window.destroy();
+			}
 		}
 		for (const screen of Quickshell.screens) {
-			if (kept.some(w => w.screen === screen))
+			if (keptEntries.some(e => e.screen === screen))
 				continue;
-			const window = root._createSurface(screen);
+			const window = root._createSurface(screen, true);
 			if (window) {
+				keptEntries.push({ window: window, screen: screen });
 				kept.push(window);
 				if (root._mode !== "windows")
 					SessionLockHost.addSurface(window);
 			}
 		}
+		root._surfaceEntries = keptEntries;
 		root.surfaces = kept;
 	}
 

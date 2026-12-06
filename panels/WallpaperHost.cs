@@ -12,6 +12,7 @@ using System.Windows.Controls;
 using System.Windows.Interop;
 using System.Windows.Media;
 using System.Windows.Threading;
+using Microsoft.Win32;
 using Forms=System.Windows.Forms;
 using Json=System.Collections.Generic.Dictionary<string,object>;
 
@@ -67,6 +68,10 @@ namespace DesktopStudio.Panels
             }
             return new Layer();
         }
+        delegate bool EnumWindowsProc(IntPtr w,IntPtr l);
+        [DllImport("user32.dll")]static extern bool EnumWindows(EnumWindowsProc proc,IntPtr l);
+        [DllImport("user32.dll")]static extern uint GetWindowThreadProcessId(IntPtr w,out uint pid);
+        [DllImport("user32.dll")]static extern bool GetLayeredWindowAttributes(IntPtr w,out uint key,out byte alpha,out uint flags);
         [DllImport("user32.dll")]static extern bool SetLayeredWindowAttributes(IntPtr w,uint key,byte alpha,uint flags);
         [DllImport("user32.dll",EntryPoint="GetWindowLongPtrW")]static extern IntPtr GetWindowLongPtr(IntPtr w,int index);
         [DllImport("user32.dll",EntryPoint="SetWindowLongPtrW")]static extern IntPtr SetWindowLongPtr(IntPtr w,int index,IntPtr value);
@@ -80,21 +85,34 @@ namespace DesktopStudio.Panels
             if(right<=left || bottom<=top)return false;
             return (right-left)*(bottom-top)>=.9*display.Width*display.Height;
         }
-        static bool CoveredBy(IntPtr w,Rect display)
+        static List<NativeRect> OccludingWindows(uint selfPid)
         {
-            if(w==IntPtr.Zero || !IsWindowVisible(w) || IsIconic(w))return false;
-            w=GetAncestor(w,2);
-            var cls=ClassOf(w);
-            if(cls=="Progman" || cls=="WorkerW" || cls=="Shell_TrayWnd" || cls=="Shell_SecondaryTrayWnd")return false;
-            int cloaked;
-            if(DwmGetWindowAttribute(w,14,out cloaked,4)==0 && cloaked!=0)return false;
-            NativeRect r;
-            return GetWindowRect(w,out r) && Covers(r,display);
+            var list=new List<NativeRect>();
+            EnumWindows((w,l)=>{
+                if(w==IntPtr.Zero || !IsWindowVisible(w) || IsIconic(w))return true;
+                uint wpid;GetWindowThreadProcessId(w,out wpid);
+                if(wpid==selfPid)return true;
+                var cls=ClassOf(w);
+                if(cls=="Progman" || cls=="WorkerW" || cls=="Shell_TrayWnd" || cls=="Shell_SecondaryTrayWnd" ||
+                   cls=="DesktopStudio.Runtime.Tile.1" || cls=="DesktopStudio.Runtime.Edge.1")return true;
+                long ex=GetWindowLongPtr(w,-20).ToInt64();
+                if((ex & 0x00000020L)!=0 || (ex & 0x00200000L)!=0)return true; // transparent or no-redirection overlay
+                if((ex & 0x00080000L)!=0){ // layered: require globally opaque alpha=255
+                    uint key,flags;byte alpha;
+                    if(!GetLayeredWindowAttributes(w,out key,out alpha,out flags) || (flags & 2)==0 || alpha<255)return true;
+                }
+                int cloaked;
+                if(DwmGetWindowAttribute(w,14,out cloaked,4)==0 && cloaked!=0)return true;
+                NativeRect r;
+                if(GetWindowRect(w,out r) && r.right>r.left && r.bottom>r.top)list.Add(r);
+                return true;
+            },IntPtr.Zero);
+            return list;
         }
 
         sealed class Surface
         {
-            internal Rect Bounds;internal HwndSource Source;internal MediaElement Player;internal bool Paused;
+            internal string DeviceName;internal Rect Bounds;internal HwndSource Source;internal MediaElement Player;internal bool Paused,Removing;
         }
 
         internal static int Run(string profile,string parentArg,string stopEvent)
@@ -114,27 +132,93 @@ namespace DesktopStudio.Panels
                 var layer=target.Parent;
                 if(layer==IntPtr.Zero)return 4;
                 NativeRect origin;GetWindowRect(layer,out origin);
+                uint selfPid=(uint)Process.GetCurrentProcess().Id;
                 var app=new Application{ShutdownMode=ShutdownMode.OnExplicitShutdown};
                 var surfaces=new List<Surface>();
                 int code=0;bool finished=false;
                 Action<int> finish=reason=>app.Dispatcher.BeginInvoke(DispatcherPriority.Send,(Action)delegate{
                     if(finished)return;finished=true;code=reason;
-                    foreach(var s in surfaces){try{s.Player.Close();s.Source.Dispose();}catch(Exception){}}
+                    foreach(var s in surfaces){s.Removing=true;try{s.Player.Close();s.Source.Dispose();}catch(Exception){}}
                     app.Shutdown();
                 });
                 var cover=new DispatcherTimer(DispatcherPriority.Background,app.Dispatcher){Interval=TimeSpan.FromMilliseconds(250)};
                 cover.Tick+=delegate{
                     cover.Stop();
-                    var foreground=GetForegroundWindow();
+                    var occluders=pauseCovered?OccludingWindows(selfPid):null;
                     foreach(var s in surfaces){
-                        bool hidden=pauseCovered && CoveredBy(foreground,s.Bounds);
+                        bool hidden=pauseCovered && occluders.Any(r=>Covers(r,s.Bounds));
                         if(hidden && !s.Paused){s.Player.Pause();s.Paused=true;}
                         else if(!hidden && s.Paused){s.Player.Play();s.Paused=false;}
                     }
                 };
                 WinEventProc changed=delegate(IntPtr hook,uint e,IntPtr w,int obj,int child,uint thread,uint time){
-                    if(obj!=0 || (e==0x800B && w!=GetForegroundWindow()))return;
+                    if(obj!=0)return;
+                    if((e==0x800B || e==0x8002 || e==0x8003) && GetAncestor(w,2)!=w)return;
                     cover.Stop();cover.Start();
+                };
+                Func<Forms.Screen,NativeRect,Surface> createSurface=(screen,org)=>{
+                    var b=screen.Bounds;
+                    var p=new HwndSourceParameters("Desktop Studio wallpaper"){
+                        ParentWindow=layer,WindowStyle=0x40000000|0x10000000|0x04000000,
+                        ExtendedWindowStyle=target.Layered?0x00080000:0,
+                        PositionX=b.X-org.left,PositionY=b.Y-org.top,Width=b.Width,Height=b.Height};
+                    var source=new HwndSource(p);
+                    if(target.Layered){
+                        // Explorer composes only layered children between the icon view and the WorkerW.
+                        // WPF child sources do not accept the layered style (Windows returns error 87 on
+                        // this build), so stop instead of decoding video nobody can see. A native
+                        // renderer is needed for this placement.
+                        SetWindowLongPtr(source.Handle,-20,new IntPtr(GetWindowLongPtr(source.Handle,-20).ToInt64()|0x00080000));
+                        if((GetWindowLongPtr(source.Handle,-20).ToInt64()&0x00080000)==0 || !SetLayeredWindowAttributes(source.Handle,0,255,2)){
+                            source.Dispose();return null;
+                        }
+                        // SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE: directly beneath the icon view.
+                        SetWindowPos(source.Handle,target.After,0,0,0,0,0x0013);
+                    }
+                    var player=new MediaElement{LoadedBehavior=MediaState.Manual,UnloadedBehavior=MediaState.Manual,
+                        IsMuted=true,Volume=0,Stretch=StretchFor(fit),ScrubbingEnabled=false};
+                    player.MediaEnded+=delegate{player.Position=TimeSpan.Zero;player.Play();};
+                    player.MediaFailed+=delegate{finish(Unplayable);};
+                    var root=new Grid{Background=Brushes.Black};root.Children.Add(player);
+                    source.RootVisual=root;
+                    var surface=new Surface{DeviceName=screen.DeviceName,Bounds=new Rect(b.X,b.Y,b.Width,b.Height),Source=source,Player=player};
+                    source.Disposed+=delegate{if(!finished && !surface.Removing)finish(0);};
+                    player.Source=new Uri(path);player.Play();
+                    return surface;
+                };
+                Action reconcile=()=>{
+                    if(finished)return;
+                    if(!IsWindow(layer)){finish(0);return;}
+                    GetWindowRect(layer,out origin);
+                    var screens=Forms.Screen.AllScreens;
+                    var byDevice=new Dictionary<string,Forms.Screen>(StringComparer.OrdinalIgnoreCase);
+                    foreach(var scr in screens)byDevice[scr.DeviceName]=scr;
+                    for(int i=surfaces.Count-1;i>=0;i--){
+                        var s=surfaces[i];
+                        Forms.Screen scr;
+                        if(!byDevice.TryGetValue(s.DeviceName,out scr)){
+                            s.Removing=true;
+                            surfaces.RemoveAt(i);
+                            try{s.Player.Close();s.Source.Dispose();}catch(Exception){}
+                        }else{
+                            var b=scr.Bounds;
+                            s.Bounds=new Rect(b.X,b.Y,b.Width,b.Height);
+                            SetWindowPos(s.Source.Handle,target.Layered?target.After:IntPtr.Zero,b.X-origin.left,b.Y-origin.top,b.Width,b.Height,
+                                target.Layered?0x0010u:0x0014u);
+                            byDevice.Remove(s.DeviceName);
+                        }
+                    }
+                    foreach(var scr in screens){
+                        if(!byDevice.ContainsKey(scr.DeviceName))continue;
+                        var added=createSurface(scr,origin);
+                        if(added==null){finish(Unplayable);return;}
+                        surfaces.Add(added);
+                    }
+                    cover.Stop();cover.Start();
+                };
+                EventHandler displayChanged=delegate{
+                    if(!finished && !app.Dispatcher.HasShutdownStarted)
+                        app.Dispatcher.BeginInvoke(DispatcherPriority.Loaded,(Action)reconcile);
                 };
                 var hooks=new List<IntPtr>();
                 var watch=new DispatcherTimer(DispatcherPriority.Background,app.Dispatcher){Interval=TimeSpan.FromSeconds(5)};
@@ -143,36 +227,13 @@ namespace DesktopStudio.Panels
                 RegisteredWaitHandle stopWatch=null;
                 try{
                     foreach(var screen in Forms.Screen.AllScreens){
-                        var b=screen.Bounds;
-                        var p=new HwndSourceParameters("Desktop Studio wallpaper"){
-                            ParentWindow=layer,WindowStyle=0x40000000|0x10000000|0x04000000,
-                            ExtendedWindowStyle=target.Layered?0x00080000:0,
-                            PositionX=b.X-origin.left,PositionY=b.Y-origin.top,Width=b.Width,Height=b.Height};
-                        var source=new HwndSource(p);
-                        if(target.Layered){
-                            // Explorer composes only layered children between the icon view and the WorkerW.
-                            // WPF child sources do not accept the layered style (Windows returns error 87 on
-                            // this build), so stop instead of decoding video nobody can see. A native
-                            // renderer is needed for this placement.
-                            SetWindowLongPtr(source.Handle,-20,new IntPtr(GetWindowLongPtr(source.Handle,-20).ToInt64()|0x00080000));
-                            if((GetWindowLongPtr(source.Handle,-20).ToInt64()&0x00080000)==0 || !SetLayeredWindowAttributes(source.Handle,0,255,2)){
-                                source.Dispose();return Unplayable;
-                            }
-                            // SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE: directly beneath the icon view.
-                            SetWindowPos(source.Handle,target.After,0,0,0,0,0x0013);
-                        }
-                        var player=new MediaElement{LoadedBehavior=MediaState.Manual,UnloadedBehavior=MediaState.Manual,
-                            IsMuted=true,Volume=0,Stretch=StretchFor(fit),ScrubbingEnabled=false};
-                        player.MediaEnded+=delegate{player.Position=TimeSpan.Zero;player.Play();};
-                        player.MediaFailed+=delegate{finish(Unplayable);};
-                        var root=new Grid{Background=Brushes.Black};root.Children.Add(player);
-                        source.RootVisual=root;
-                        source.Disposed+=delegate{if(!finished)finish(0);};
-                        player.Source=new Uri(path);player.Play();
-                        surfaces.Add(new Surface{Bounds=new Rect(b.X,b.Y,b.Width,b.Height),Source=source,Player=player});
+                        var created=createSurface(screen,origin);
+                        if(created==null)return Unplayable;
+                        surfaces.Add(created);
                     }
+                    SystemEvents.DisplaySettingsChanged+=displayChanged;
                     if(pauseCovered)
-                        foreach(var range in new[]{new uint[]{0x3,0x3},new uint[]{0x16,0x17},new uint[]{0x800B,0x800B}})
+                        foreach(var range in new[]{new uint[]{0x3,0x3},new uint[]{0x16,0x17},new uint[]{0x8002,0x8003},new uint[]{0x800B,0x800B}})
                             hooks.Add(SetWinEventHook(range[0],range[1],IntPtr.Zero,changed,0,0,2));
                     parent.Exited+=delegate{finish(0);};parent.EnableRaisingEvents=true;
                     stopWatch=ThreadPool.RegisterWaitForSingleObject(stop,(o,t)=>finish(0),null,Timeout.Infinite,true);
@@ -182,6 +243,7 @@ namespace DesktopStudio.Panels
                     return code;
                 }finally{
                     finished=true;
+                    SystemEvents.DisplaySettingsChanged-=displayChanged;
                     foreach(var h in hooks)if(h!=IntPtr.Zero)UnhookWinEvent(h);
                     GC.KeepAlive(changed);
                     if(stopWatch!=null)stopWatch.Unregister(null);

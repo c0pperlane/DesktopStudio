@@ -17,6 +17,8 @@
 #include <vector>
 
 #include "config.hpp"
+#include "host/gamemode.hpp"
+#include "host/screens.hpp"
 #include "layout.hpp"
 #include "manager.hpp"
 #include "policy.hpp"
@@ -567,21 +569,56 @@ void wmSelfTest(const std::function<void(const QString&, bool, const QString&)>&
 		n.setMinSize(2, QSize(300, 800));
 		pl = n.arrange(k1, work, monitor, 1.0);
 		check("tiling: min size: a stacked split moves for a tall minimum", fits(pl, n) && rectOf(pl, 2).height() >= 800, describe(pl));
-		// Impossible: two apps that each need 1000 px of 1920 cannot sit side by side. The newer
+		// Impossible: two apps that each need 1000x600 of 1920x1040 cannot fit side-by-side OR stacked. The newer
 		// one is reported unfit (the manager floats it centred); the rest then fit.
 		TilingEngine u;
 		u.params = params();
 		u.addWindow(1, k1, false, {}, 0);
 		u.addWindow(2, k1, false, {}, 1);
-		u.setMinSize(1, QSize(1000, 300));
-		u.setMinSize(2, QSize(1000, 300));
+		u.setMinSize(1, QSize(1000, 600));
+		u.setMinSize(2, QSize(1000, 600));
 		pl = u.arrange(k1, work, monitor, 1.0);
 		bool reported = false;
 		for (const auto& p: pl) reported = reported || p.unfit;
-		u.setFloating(2, true, QRect(460, 300, 1000, 600), 0);
+		u.setFloating(2, true, QRect(460, 220, 1000, 600), 0);
 		auto after = u.arrange(k1, work, monitor, 1.0);
 		check("tiling: min size: neighbours that cannot both fit are reported unfit, the rest then fit",
 		      reported && fits(after, u) && rectOf(after, 1).width() == 1900, describe(pl) + " -> " + describe(after));
+		// Wide-minimum Electron app (Discord 940 DIP = 1410x750 @ 150% DPI) + sibling (1200x500):
+		// cannot fit side-by-side (1410+1200 > 2490) but fit stacked (750+500 <= 1532) -> auto-flips to vertical stack.
+		{
+			const QRect hiMon(0, 0, 2560, 1600), hiWork(0, 48, 2560, 1552);
+			TilingEngine d;
+			d.params = params();
+			d.params.preserveSplit = true;
+			d.addWindow(1, k1, false, {}, 0);
+			d.addWindow(2, k1, false, {}, 1);
+			d.arrange(k1, hiWork, hiMon, 1.0); // locks split side-by-side initially via preserveSplit
+			d.setMinSize(1, QSize(1200, 500));
+			d.setMinSize(2, QSize(1410, 750));
+			auto dpl = d.arrange(k1, hiWork, hiMon, 1.0);
+			auto r1 = rectOf(dpl, 1), r2 = rectOf(dpl, 2);
+			bool stacked = r1.bottom() < r2.top() && r1.width() >= 1200 && r1.height() >= 500 &&
+			               r2.width() >= 1410 && r2.height() >= 750 && noOverlap(dpl) &&
+			               !dpl[0].unfit && !dpl[1].unfit && hiWork.contains(r1) && hiWork.contains(r2);
+
+			// Symmetric: portrait box (1200x1600) where stacked overflows height (900+900 > 1600) but side-by-side fits.
+			const QRect portMon(0, 0, 1200, 1600);
+			TilingEngine p;
+			p.params = params();
+			p.addWindow(1, k1, false, {}, 0);
+			p.addWindow(2, k1, false, {}, 1);
+			p.setMinSize(1, QSize(500, 900));
+			p.setMinSize(2, QSize(500, 900));
+			auto ppl = p.arrange(k1, portMon, portMon, 1.0);
+			auto pr1 = rectOf(ppl, 1), pr2 = rectOf(ppl, 2);
+			bool sideBySide = pr1.right() < pr2.left() && pr1.width() >= 500 && pr1.height() >= 900 &&
+			                  pr2.width() >= 500 && pr2.height() >= 900 && noOverlap(ppl) &&
+			                  !ppl[0].unfit && !ppl[1].unfit;
+
+			check("tiling: min size: dwindle auto-flips wide-minimum Electron (Discord) to vertical stack and tall to horizontal",
+			      stacked && sideBySide, describe(dpl) + " | " + describe(ppl));
+		}
 		// Bigger than the work area: unfit even alone.
 		TilingEngine a;
 		a.params = params();
@@ -1564,6 +1601,196 @@ addCustomGlobal("U", "quickshell:customPanel")
 			                  wsConf.workspaceAnimations && wsConf.workspaceGap == 18 && wsConf.workspaceAnimStyle == "slidefade" &&
 			                  wsConf.workspaceAnimMs == 240 && std::abs(wsConf.workspaceBezier[1] - 0.8) < 1e-6;
 			check("tiling config: Hyprland workspaces animation curve, speed, style and gaps_workspaces parsed", parsedWsOk, {});
+		}
+	}
+
+	// ---- multi-monitor: movewindow across populated monitors, dispatchers, aliases, monitorGone, fullscreen ----
+	{
+		const QRect mon1(0, 0, 1920, 1080), work1(0, 40, 1920, 1040);
+		const QRect mon2(1920, 0, 1920, 1080), work2(1920, 40, 1920, 1040);
+		const QList<policy::MonitorArea> mons {
+		    {0, "DP-1", R"(\\.\DISPLAY1)", mon1, work1, 1.0},
+		    {1, "DP-2", R"(\\.\DISPLAY2)", mon2, work2, 1.0},
+		};
+		const WsKey mk1 {1, "DP-1"}, mk2 {1, "DP-2"};
+
+		// 1. movewindow l/r: swaps within same monitor first, then moves into populated adjacent monitor (no cross-monitor swap).
+		{
+			TilingEngine e;
+			e.params = params();
+			e.addWindow(1, mk1, false, {}, 0);
+			e.addWindow(2, mk1, false, {}, 1);
+			e.addWindow(3, mk2, false, {}, 0);
+			e.addWindow(4, mk2, false, {}, 3);
+
+			WsKey oldK, newK;
+			bool step1 = policy::moveTiledDir(e, 1, Dir::Right, false, mons, &oldK, &newK);
+			bool swappedSame = step1 && e.window(1)->key == mk1 && e.window(2)->key == mk1 &&
+			                   rectOf(e.arrange(mk1, work1, mon1, 1.0), 1).x() > rectOf(e.arrange(mk1, work1, mon1, 1.0), 2).x();
+
+			bool step2 = policy::moveTiledDir(e, 1, Dir::Right, false, mons, &oldK, &newK);
+			auto on1 = e.windowsOn(mk1);
+			auto on2 = e.windowsOn(mk2);
+			bool movedAcross = step2 && oldK == mk1 && newK == mk2 && e.window(1)->key == mk2 &&
+			                   on1 == QList<WinId> {2} && on2.size() == 3 && on2.contains(1) && on2.contains(3) && on2.contains(4);
+
+			bool step3 = policy::moveTiledDir(e, 3, Dir::Left, false, mons, &oldK, &newK);
+			bool movedLeft = step3 && e.window(3)->key == mk1 && e.windowsOn(mk1).size() == 2 && e.windowsOn(mk2).size() == 2;
+
+			check("multi-monitor: movewindow l/r moves into populated adjacent monitor without swapping across monitors",
+			      swappedSame && movedAcross && movedLeft,
+			      QString("same=%1 across=%2 left=%3").arg(swappedSame).arg(movedAcross).arg(movedLeft));
+		}
+
+		// 2. focusmonitor / movewindow mon:... / movecurrentworkspacetomonitor / swapactiveworkspaces dispatchers & targets.
+		{
+			QStringList seen;
+			auto& td = desktop::tilingDispatch();
+			auto saved = td;
+			td = [&](const QString& n, const QString& a) {
+				static const QStringList mm {"focusmonitor", "movewindow", "movecurrentworkspacetomonitor", "swapactiveworkspaces"};
+				if (!mm.contains(n)) return -1;
+				seen << (n + " " + a).trimmed();
+				return 1;
+			};
+			bool ok = hyprland::dispatchRequest("focusmonitor r") && hyprland::dispatchRequest("focusmonitor DP-2") &&
+			          hyprland::dispatchRequest("movewindow mon:DP-2") &&
+			          hyprland::dispatchRequest("movecurrentworkspacetomonitor DP-2") &&
+			          hyprland::dispatchRequest("swapactiveworkspaces DP-1 DP-2") &&
+			          hyprland::dispatchRequest("hl.dsp.focus({ monitor = \"DP-2\" })") &&
+			          hyprland::dispatchRequest("hl.dsp.window.move({ monitor = \"DP-2\" })") &&
+			          hyprland::dispatchRequest("hl.dsp.movecurrentworkspacetomonitor(\"DP-2\")") &&
+			          hyprland::dispatchRequest("hl.dsp.swapactiveworkspaces({ m1 = \"DP-1\", m2 = \"DP-2\" })");
+			td = saved;
+			const QStringList expect {
+			    "focusmonitor r", "focusmonitor DP-2", "movewindow mon:DP-2", "movecurrentworkspacetomonitor DP-2",
+			    "swapactiveworkspaces DP-1 DP-2", "focusmonitor DP-2", "movewindow mon:DP-2",
+			    "movecurrentworkspacetomonitor DP-2", "swapactiveworkspaces DP-1 DP-2",
+			};
+
+			int idOut = -1;
+			bool targetOk = policy::resolveMonitorTarget("r", "DP-1", mons, &idOut) == "DP-2" && idOut == 1 &&
+			                policy::resolveMonitorTarget("l", "DP-2", mons, &idOut) == "DP-1" && idOut == 0 &&
+			                policy::resolveMonitorTarget("+1", "DP-2", mons, &idOut) == "DP-1" &&
+			                policy::resolveMonitorTarget("-1", "DP-1", mons, &idOut) == "DP-2" &&
+			                policy::resolveMonitorTarget("current", "DP-2", mons, &idOut) == "DP-2" &&
+			                policy::resolveMonitorTarget("1", "DP-1", mons, &idOut) == "DP-2";
+			QRect clamped = policy::clampFloatRect(QRect(2400, 1200, 800, 600), work1);
+			bool clampOk = work1.contains(clamped) && clamped.size() == QSize(800, 600);
+
+			TilingConfig mmCfg = defaultTilingConfig();
+			applyHyprConfig(FileSet {
+			    {"hyprland.conf",
+			     "bind = SUPER, M, focusmonitor, r\n"
+			     "bind = SUPER SHIFT, M, movewindow, mon:DP-2\n"
+			     "bind = SUPER ALT, M, movecurrentworkspacetomonitor, +1\n"
+			     "bind = SUPER CTRL, M, swapactiveworkspaces, DP-1 DP-2\n"}},
+			    mmCfg);
+			bool bindsOk = mmCfg.binds.contains("focusmonitor r") && mmCfg.binds.contains("movewindow mon:DP-2") &&
+			               mmCfg.binds.contains("movecurrentworkspacetomonitor +1") &&
+			               mmCfg.binds.contains("swapactiveworkspaces DP-1 DP-2");
+
+			check("multi-monitor: focusmonitor, movewindow mon:, movecurrentworkspacetomonitor and swapactiveworkspaces dispatchers",
+			      ok && seen == expect && targetOk && clampOk && bindsOk,
+			      seen.join(" | "));
+		}
+
+		// 3. Stable monitor alias preservation on left-monitor hot-plug.
+		{
+			ScreenAliasRegistry reg;
+			const QList<ScreenAliasRegistry::ScreenDesc> initial {
+			    {R"(\\.\DISPLAY1)", QRect(0, 0, 1920, 1080)},
+			    {R"(\\.\DISPLAY2)", QRect(1920, 0, 1920, 1080)},
+			};
+			bool initOk = reg.aliasFor(R"(\\.\DISPLAY1)", initial) == "DP-1" &&
+			              reg.aliasFor(R"(\\.\DISPLAY2)", initial) == "DP-2";
+
+			// Hot-plug DISPLAY3 to the left of DISPLAY1: existing DP-1 / DP-2 must NOT renumber.
+			const QList<ScreenAliasRegistry::ScreenDesc> leftPlug {
+			    {R"(\\.\DISPLAY3)", QRect(-1920, 0, 1920, 1080)},
+			    {R"(\\.\DISPLAY1)", QRect(0, 0, 1920, 1080)},
+			    {R"(\\.\DISPLAY2)", QRect(1920, 0, 1920, 1080)},
+			};
+			bool leftOk = reg.aliasFor(R"(\\.\DISPLAY3)", leftPlug) == "DP-3" &&
+			              reg.aliasFor(R"(\\.\DISPLAY1)", leftPlug) == "DP-1" &&
+			              reg.aliasFor(R"(\\.\DISPLAY2)", leftPlug) == "DP-2";
+
+			// Unplug DISPLAY2 and plug DISPLAY4 above: DISPLAY4 gets DP-4; re-plugging DISPLAY2 returns DP-2.
+			const QList<ScreenAliasRegistry::ScreenDesc> topPlug {
+			    {R"(\\.\DISPLAY4)", QRect(0, -1080, 1920, 1080)},
+			    {R"(\\.\DISPLAY3)", QRect(-1920, 0, 1920, 1080)},
+			    {R"(\\.\DISPLAY1)", QRect(0, 0, 1920, 1080)},
+			};
+			bool topOk = reg.aliasFor(R"(\\.\DISPLAY4)", topPlug) == "DP-4" &&
+			             reg.aliasFor(R"(\\.\DISPLAY1)", topPlug) == "DP-1" &&
+			             reg.aliasFor(R"(\\.\DISPLAY3)", topPlug) == "DP-3" &&
+			             reg.aliasFor(R"(\\.\DISPLAY2)", leftPlug) == "DP-2";
+
+			check("multi-monitor: stable monitor alias preservation on left-monitor hot-plug",
+			      initOk && leftOk && topOk, {});
+		}
+
+		// 4. monitorGone bypasses grace & busy, empty WsKey / Parked pruning, and DPI minSize invalidation.
+		{
+			bool policyOk = policy::shouldFollowMonitorChange(false, true, true, true, false) &&
+			                policy::shouldFollowMonitorChange(false, true, false, true, false) &&
+			                !policy::shouldFollowMonitorChange(false, false, false, true, true) &&
+			                !policy::shouldFollowMonitorChange(false, false, true, false, false) &&
+			                policy::shouldFollowMonitorChange(true, false, true, true, false);
+
+			TilingEngine e;
+			e.params = params();
+			e.addWindow(10, mk1, false, {}, 0);
+			e.addWindow(20, mk2, false, {}, 0);
+			e.setMinSize(20, QSize(1200, 600));
+			e.moveWindow(20, mk1, 0);
+			bool prunedOnMove = !e.keys().contains(mk2) && !e.window(20)->minSize.isValid();
+
+			e.addWindow(30, mk2, false, {}, 0);
+			e.parkWindow(30);
+			bool parkedBefore = e.isParked(30);
+			e.pruneMissingMonitors({"DP-1"});
+			bool prunedParked = parkedBefore && !e.isParked(30) && !e.keys().contains(mk2);
+			bool dpiBorderOk = policy::scaleBorderPx(7, 1.0, 2.0) == 14 && policy::scaleBorderPx(14, 2.0, 1.0) == 7;
+
+			check("multi-monitor: monitorGone bypasses grace/busy, prunes empty spaces & parked keys, invalidates DPI minSize",
+			      policyOk && prunedOnMove && prunedParked && dpiBorderOk,
+			      QString("pol=%1 mv=%2 pk=%3 dpi=%4").arg(policyOk).arg(prunedOnMove).arg(prunedParked).arg(dpiBorderOk));
+		}
+
+		// 5. Per-monitor fullscreen isolation (focus candidates, per-monitor Z-order scope, and bar lowering).
+		{
+			TilingEngine e;
+			e.params = params();
+			e.addWindow(1, mk1, false, {}, 0);
+			e.addWindow(2, mk1, false, {}, 1);
+			e.addWindow(3, mk1, false, {}, 2);
+			e.setFullscreen(3, 0);
+			e.addWindow(4, mk2, false, {}, 0);
+			e.addWindow(5, mk2, false, {}, 4);
+
+			auto vis1 = policy::visibleMonitorPlacements(e.arrange(mk1, work1, mon1, 1.0));
+			auto vis2 = policy::visibleMonitorPlacements(e.arrange(mk2, work2, mon2, 1.0));
+			bool focusIso = vis1.size() == 1 && vis1.first().id == 3 && vis2.size() == 2;
+
+			e.setFullscreen(3, 1); // maximized: tiled 1 & 2 covered, floating 6 stays focusable
+			e.addWindow(6, mk1, true, QRect(200, 200, 400, 300), 0);
+			auto vis1Max = policy::visibleMonitorPlacements(e.arrange(mk1, work1, mon1, 1.0));
+			bool maxIso = vis1Max.size() == 2 && (vis1Max[0].id == 3 || vis1Max[1].id == 3) &&
+			              (vis1Max[0].id == 6 || vis1Max[1].id == 6);
+
+			// Monitor 1 untiled window below Monitor 2 tile in global Z-order must NOT affect Monitor 2's tile!
+			const QList<WinId> zOrder {4, 1, 100};
+			WinId low1 = 0, low2 = 0;
+			auto aboveM1 = policy::tilesAboveLowestUntiled(zOrder, {1}, {100}, &low1);
+			auto aboveM2 = policy::tilesAboveLowestUntiled(zOrder, {4}, {}, &low2);
+			bool zIso = low1 == 100 && aboveM1 == QList<WinId> {1} && low2 == 0 && aboveM2.isEmpty();
+
+			bool barIso = gamemode::lowersBar(1, 1, true, false) && !gamemode::lowersBar(2, 1, true, false);
+
+			check("multi-monitor: per-monitor fullscreen isolation for focus, Z-order and bars",
+			      focusIso && maxIso && zIso && barIso,
+			      QString("focus=%1 max=%2 z=%3 bar=%4").arg(focusIso).arg(maxIso).arg(zIso).arg(barIso));
 		}
 	}
 

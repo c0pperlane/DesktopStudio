@@ -207,7 +207,7 @@ namespace DesktopStudio
                     });
                     Button("Import timed lyrics…",delegate{
                         var dialog=new OpenFileDialog{Filter="Timed lyrics and subtitles (*.lrc;*.srt;*.vtt)|*.lrc;*.srt;*.vtt",Title="Import timed lyrics for "+title};
-                        if(dialog.ShowDialog(window)==true)SendMedia("importLrc",dialog.FileName,current);
+                        if(dialog.ShowDialog(ActiveWindow)==true)SendMedia("importLrc",dialog.FileName,current);
                     });
                 }
                 if(title.Length>0 && playerStatus.StartsWith("Command ",StringComparison.OrdinalIgnoreCase))Explain(playerStatus);

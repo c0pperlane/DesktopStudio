@@ -367,36 +367,42 @@ namespace DesktopStudio
 "ShellRoot {\n"+
 "    SystemClock { id: clock; precision: SystemClock.Seconds }\n"+
 "\n"+
-"    PanelWindow {\n"+
-"        anchors { top: true; right: true }\n"+
-"        margins { top: 28; right: 28 }\n"+
-"        implicitWidth: 280\n"+
-"        implicitHeight: 116\n"+
-"        exclusionMode: ExclusionMode.Ignore\n"+
-"        color: \"transparent\"\n"+
+"    Variants {\n"+
+"        model: Quickshell.screens\n"+
 "\n"+
-"        Rectangle {\n"+
-"            anchors.fill: parent\n"+
-"            radius: 20\n"+
-"            color: \"#dd1b1c24\"\n"+
-"            border.width: 1\n"+
-"            border.color: \"#3d4052\"\n"+
+"        PanelWindow {\n"+
+"            required property var modelData\n"+
+"            screen: modelData\n"+
+"            anchors { top: true; right: true }\n"+
+"            margins { top: 28; right: 28 }\n"+
+"            implicitWidth: 280\n"+
+"            implicitHeight: 116\n"+
+"            exclusionMode: ExclusionMode.Ignore\n"+
+"            color: \"transparent\"\n"+
 "\n"+
-"            Column {\n"+
-"                anchors.centerIn: parent\n"+
-"                spacing: 4\n"+
-"                Text {\n"+
-"                    anchors.horizontalCenter: parent.horizontalCenter\n"+
-"                    text: Qt.formatDateTime(clock.date, \"HH:mm\")\n"+
-"                    color: \"#f5f3fa\"\n"+
-"                    font.pixelSize: 36\n"+
-"                    font.bold: true\n"+
-"                }\n"+
-"                Text {\n"+
-"                    anchors.horizontalCenter: parent.horizontalCenter\n"+
-"                    text: Qt.formatDateTime(clock.date, \"dddd, d MMMM\")\n"+
-"                    color: \"#b9ace9\"\n"+
-"                    font.pixelSize: 13\n"+
+"            Rectangle {\n"+
+"                anchors.fill: parent\n"+
+"                radius: 20\n"+
+"                color: \"#dd1b1c24\"\n"+
+"                border.width: 1\n"+
+"                border.color: \"#3d4052\"\n"+
+"\n"+
+"                Column {\n"+
+"                    anchors.centerIn: parent\n"+
+"                    spacing: 4\n"+
+"                    Text {\n"+
+"                        anchors.horizontalCenter: parent.horizontalCenter\n"+
+"                        text: Qt.formatDateTime(clock.date, \"HH:mm\")\n"+
+"                        color: \"#f5f3fa\"\n"+
+"                        font.pixelSize: 36\n"+
+"                        font.bold: true\n"+
+"                    }\n"+
+"                    Text {\n"+
+"                        anchors.horizontalCenter: parent.horizontalCenter\n"+
+"                        text: Qt.formatDateTime(clock.date, \"dddd, d MMMM\")\n"+
+"                        color: \"#b9ace9\"\n"+
+"                        font.pixelSize: 13\n"+
+"                    }\n"+
 "                }\n"+
 "            }\n"+
 "        }\n"+

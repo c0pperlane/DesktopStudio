@@ -181,7 +181,7 @@ namespace DesktopStudio
             catch (Exception) { }
 
             if (!testMode)
-                managedPref = ApplyWindowsGpuPreferences(managedPref);
+                managedPref = ApplyWindowsGpuPreferences(managedPref, mode);
 
             try
             {
@@ -211,11 +211,10 @@ namespace DesktopStudio
             catch (Exception) { }
         }
 
-        // Keeps Studio.exe on power-saving iGPU so OEM GPU mode switchers never close the editor,
-        // and deletes any previously managed QmlHostCore.exe / Runtime.exe entries from
-        // HKCU\Software\Microsoft\DirectX\UserGpuPreferences so DXGI EnumAdapterByGpuPreference
-        // stays unpoisoned.
-        static bool ApplyWindowsGpuPreferences(bool alreadyManaged)
+        // Pins Studio.exe to iGPU only when "iGPU Only" is active, clears any managed Studio.exe iGPU
+        // pin in "Use dGPU when available" mode so Studio can use the dGPU, and deletes any managed
+        // QmlHostCore.exe / Runtime.exe entries from UserGpuPreferences so DXGI stays unpoisoned.
+        static bool ApplyWindowsGpuPreferences(bool alreadyManaged, string mode)
         {
             try
             {
@@ -240,8 +239,17 @@ namespace DesktopStudio
                     if (File.Exists(studioBin))
                     {
                         string studioExisting = key.GetValue(studioBin) as string;
-                        if (studioExisting == null || studioExisting == "GpuPreference=2;")
-                            key.SetValue(studioBin, "GpuPreference=1;", RegistryValueKind.String);
+                        if (mode == Igpu)
+                        {
+                            if (studioExisting == null || studioExisting == "GpuPreference=2;")
+                            {
+                                key.SetValue(studioBin, "GpuPreference=1;", RegistryValueKind.String);
+                                return true;
+                            }
+                            return studioExisting == "GpuPreference=1;";
+                        }
+                        if (studioExisting != null && (alreadyManaged || studioExisting == "GpuPreference=1;"))
+                            key.DeleteValue(studioBin, false);
                     }
                     return false;
                 }

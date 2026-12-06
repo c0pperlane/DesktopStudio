@@ -141,7 +141,7 @@ namespace DesktopStudio.Panels
             else if(!want && dashShown)CloseDashboard();
             // Sample quickly only near the island; elsewhere a slow poll costs next to nothing.
             bool near=hover.State!=IslandHoverMachine.Phase.Closed || DashboardVisible ||
-                (Math.Abs(p.X-(trigger.Left+trigger.Right)/2)<trigger.Width/2+240*s && p.Y<pill.Bottom+160*s);
+                (Math.Abs(p.X-(trigger.Left+trigger.Right)/2)<trigger.Width/2+240*s && p.Y>=pill.Top-160*s && p.Y<pill.Bottom+160*s);
             var interval=TimeSpan.FromMilliseconds(near?30:150);
             if(hoverPoll.Interval!=interval)hoverPoll.Interval=interval;
         }
@@ -163,24 +163,48 @@ namespace DesktopStudio.Panels
             return new Rect(cx-w/2,top,w,win.Top+h-top);
         }
 
+        static bool IsShellOrOverlayWindow(IntPtr w)
+        {
+            var name=new StringBuilder(64);GetClassName(w,name,64);
+            var c=name.ToString();
+            if(c=="Progman" || c=="WorkerW" || c=="Shell_TrayWnd" || c=="Shell_SecondaryTrayWnd" ||
+               c=="DesktopStudio.Runtime.Tile.1" || c=="DesktopStudio.Runtime.Edge.1")return true;
+            return (GetWindowLongPtr(w,-20).ToInt64() & 0x00000020L)!=0; // WS_EX_TRANSPARENT
+        }
+        static bool IsTitledMaximized(IntPtr w)
+        {
+            // A maximised window with a title bar is not fullscreen, even where it covers the screen.
+            return IsZoomed(w) && (GetWindowLongPtr(w,-16).ToInt64() & 0x00C00000L)==0x00C00000L;
+        }
         // A fullscreen game, video or presentation on the island's display: never open over it.
         bool FullscreenInFront()
         {
-            int state;
-            if(SHQueryUserNotificationState(out state)==0 && (state==2 || state==3 || state==4))return true;
-            var front=GetForegroundWindow();
-            if(front==IntPtr.Zero || source==null || front==source.Handle)return false;
-            var name=new StringBuilder(64);GetClassName(front,name,64);
-            var c=name.ToString();
-            if(c=="Progman" || c=="WorkerW" || c=="Shell_TrayWnd" || c=="Shell_SecondaryTrayWnd")return false;
-            // A maximised window with a title bar is not fullscreen, even where it covers the screen.
-            if(IsZoomed(front) && (GetWindowLongPtr(front,-16).ToInt64() & 0x00C00000L)==0x00C00000L)return false;
-            var monitor=MonitorFromWindow(front,2);
-            if(monitor!=MonitorFromWindow(source.Handle,2))return false;
+            if(source==null)return false;
+            var islandMonitor=MonitorFromWindow(source.Handle,2);
             var info=new MonitorInfo{Size=Marshal.SizeOf(typeof(MonitorInfo))};
-            NativeRect r;
-            if(!GetMonitorInfo(monitor,ref info) || !GetWindowRect(front,out r))return false;
-            return r.Left<=info.Monitor.Left && r.Top<=info.Monitor.Top && r.Right>=info.Monitor.Right && r.Bottom>=info.Monitor.Bottom;
+            if(!GetMonitorInfo(islandMonitor,ref info))return false;
+            var front=GetForegroundWindow();
+            int state;
+            // SHQueryUserNotificationState is global across monitors; only apply it when the
+            // foreground app is on this island's display.
+            if(front!=IntPtr.Zero && front!=source.Handle && MonitorFromWindow(front,2)==islandMonitor &&
+               !IsShellOrOverlayWindow(front) &&
+               SHQueryUserNotificationState(out state)==0 && (state==3 || state==4 || (state==2 && !IsTitledMaximized(front))))
+                return true;
+            bool found=false;
+            EnumWindows((w,l)=>{
+                if(w==source.Handle || !IsWindowVisible(w) || IsIconic(w) || IsShellOrOverlayWindow(w) || IsTitledMaximized(w))return true;
+                int cloaked;
+                if(DwmGetWindowAttribute(w,14,out cloaked,4)==0 && cloaked!=0)return true;
+                if(MonitorFromWindow(w,2)!=islandMonitor)return true;
+                NativeRect r;
+                if(GetWindowRect(w,out r) && r.Left<=info.Monitor.Left && r.Top<=info.Monitor.Top && r.Right>=info.Monitor.Right && r.Bottom>=info.Monitor.Bottom){
+                    found=true;
+                    return false;
+                }
+                return true;
+            },IntPtr.Zero);
+            return found;
         }
 
         void OpenDashboard()
@@ -299,6 +323,11 @@ namespace DesktopStudio.Panels
             CollapseDashboard();
         }
 
+        delegate bool EnumWindowsProc(IntPtr hwnd,IntPtr lparam);
+        [DllImport("user32.dll")]static extern bool EnumWindows(EnumWindowsProc proc,IntPtr lparam);
+        [DllImport("user32.dll")]static extern bool IsWindowVisible(IntPtr hwnd);
+        [DllImport("user32.dll")]static extern bool IsIconic(IntPtr hwnd);
+        [DllImport("dwmapi.dll")]static extern int DwmGetWindowAttribute(IntPtr hwnd,int attr,out int value,int size);
         [DllImport("user32.dll")]static extern bool GetCursorPos(out NativePoint point);
         [DllImport("user32.dll")]static extern bool GetWindowRect(IntPtr hwnd,out NativeRect rect);
         [DllImport("user32.dll")]static extern uint GetDpiForWindow(IntPtr hwnd);

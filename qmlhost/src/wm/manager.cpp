@@ -32,6 +32,7 @@
 
 #include "config.hpp"
 #include "elevatedhelper.hpp"
+#include "host/gamemode.hpp"
 #include "layout.hpp"
 #include "modules/desktop/common.hpp"
 #include "modules/desktop/desktopmodel.hpp"
@@ -139,7 +140,7 @@ QRect windowRect(HWND h) {
 	return qrect(r);
 }
 
-// Outer (GetWindowRect) rect whose visible DWM frame is `visible`.
+// Outer (GetWindowRect) rect whose visible DWM frame is `visible`, scaled when crossing DPI monitors.
 QRect outerFor(HWND h, const QRect& visible) {
 	RECT wr {};
 	GetWindowRect(h, &wr);
@@ -149,6 +150,23 @@ QRect outerFor(HWND h, const QRect& visible) {
 	int t = std::clamp(static_cast<int>(fb.top - wr.top), 0, 40);
 	int r = std::clamp(static_cast<int>(wr.right - fb.right), 0, 40);
 	int b = std::clamp(static_cast<int>(wr.bottom - fb.bottom), 0, 40);
+	double srcScale = 1.0;
+	if (HMONITOR srcMon = MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST)) {
+		UINT dx = 96, dy = 96;
+		if (SUCCEEDED(GetDpiForMonitor(srcMon, MDT_EFFECTIVE_DPI, &dx, &dy)) && dx > 0) srcScale = dx / 96.0;
+	}
+	double dstScale = srcScale;
+	POINT pt {visible.center().x(), visible.center().y()};
+	if (HMONITOR dstMon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST)) {
+		UINT dx = 96, dy = 96;
+		if (SUCCEEDED(GetDpiForMonitor(dstMon, MDT_EFFECTIVE_DPI, &dx, &dy)) && dx > 0) dstScale = dx / 96.0;
+	}
+	if (std::abs(dstScale - srcScale) > 1e-3) {
+		l = policy::scaleBorderPx(l, srcScale, dstScale);
+		t = policy::scaleBorderPx(t, srcScale, dstScale);
+		r = policy::scaleBorderPx(r, srcScale, dstScale);
+		b = policy::scaleBorderPx(b, srcScale, dstScale);
+	}
 	return QRect(visible.x() - l, visible.y() - t, visible.width() + l + r, visible.height() + t + b);
 }
 
@@ -365,6 +383,8 @@ private:
 		policy::RefusalProbe probe; // min-size learning needs a stable refusal
 		bool viaHelper = false;   // elevated window: moved through the elevated helper
 		QSize minSize;            // minimum visible size (asked or learned from a refused placement)
+		QString minSizeMonitor;   // monitor whose DPI produced minSize
+		double minSizeScale = 0.0;
 		COLORREF border = kColorDefault;
 		int corner = -1;
 		bool borderSet = false;
@@ -431,15 +451,25 @@ private:
 	void helperLost();
 
 	struct MonitorGeo {
+		int id = 0;
 		QString name;
+		QString description;
 		HMONITOR hmon = nullptr;
 		QRect monitor, work;
 		double scale = 1;
 		int refresh = 60;
 	};
 	QList<MonitorGeo> monitorGeos() const;
+	QList<policy::MonitorArea> monitorAreas() const;
 	MonitorGeo geoFor(const QString& name) const;
 	QString monitorAt(const QPoint& p) const;
+	void onMonitorsOrDpiChanged();
+	void resetMinSizeFor(WinId w);
+	void refreshMinSizeFor(WinId w, const QString& targetMon, bool queryIfOnTarget);
+	bool moveWindowToMonitor(WinId w, const QString& targetMon);
+	bool focusMonitor(const QString& target);
+	bool moveCurrentWorkspaceToMonitor(const QString& target);
+	bool swapActiveWorkspaces(const QString& arg);
 	WinId focused() const;
 	WinId resolveWindow(const QString& arg) const;
 	bool floatToggle(WinId w, int mode);
@@ -517,6 +547,7 @@ private:
 	bool started = false;
 	bool zOrderDirty = true;
 	qint64 lastZOrderScanAt = 0;
+	QHash<QString, double> monitorScales;
 	QList<QMetaObject::Connection> conns;
 };
 
@@ -805,9 +836,7 @@ void Manager::startWm() {
 	});
 	this->conns << QObject::connect(model, &DesktopModel::monitorsChanged, this, [this] {
 		this->zOrderDirty = true;
-		auto* m = DesktopModel::instance();
-		for (auto h: m->windowOrder()) this->consider(h, false);
-		this->markAllDirty();
+		this->onMonitorsOrDpiChanged();
 	});
 	this->conns << QObject::connect(model, &DesktopModel::activeWindowChanged, this, [this] {
 		this->zOrderDirty = true;
@@ -842,6 +871,7 @@ void Manager::startWm() {
 	this->bindKeys();
 	this->applyHover();
 
+	for (const auto& g: this->monitorGeos()) this->monitorScales.insert(g.name, g.scale);
 	for (auto h: model->windowOrder()) this->consider(h, false);
 	this->markAllDirty();
 	this->writeStatus();
@@ -1095,6 +1125,7 @@ void Manager::consider(WinId w, bool fresh) {
 		return;
 	}
 	auto key = this->keyOf(*info);
+	const QString spawnMonitor = key.monitor;
 	qint64 now = this->clock.elapsed();
 	// Back from a desktop switch, the tray, a minimize or full screen: not a new window (no pop-in,
 	// no move to the pointer's monitor); the engine puts it back into its old slot, with the
@@ -1146,7 +1177,6 @@ void Manager::consider(WinId w, bool fresh) {
 		                 QString("tiling: %1 (%2, %3) %4: %5%6")
 		                     .arg(info->appClass, info->winClass, desktop::hwndAddress(w), floats ? QString("floats") : QString("tiles"), it->reason,
 		                          key.workspace < 0 ? QString(" (on no workspace)") : QString()));
-		if (!floats && !traits.elevated) it->minSize = askMinSize(h, traits.workArea);
 	}
 	auto& m = it.value();
 	m.viaHelper = traits.elevated;
@@ -1177,10 +1207,25 @@ void Manager::consider(WinId w, bool fresh) {
 			if (!mon.isEmpty() && mon != key.monitor) key.monitor = mon;
 		}
 	}
+	if (isNew && !wantFloat && !traits.elevated) {
+		const auto spawnGeo = this->geoFor(spawnMonitor);
+		const auto targetGeo = this->geoFor(key.monitor);
+		if (key.monitor == spawnMonitor || std::abs(spawnGeo.scale - targetGeo.scale) < 1e-3) {
+			m.minSize = askMinSize(h, targetGeo.work.size());
+			m.minSizeMonitor = key.monitor;
+			m.minSizeScale = targetGeo.scale;
+		}
+	}
 	if (!m.inEngine) {
 		this->engine.addWindow(w, key, wantFloat, info->rect, this->focused());
 		if (m.minSize.isValid()) this->engine.setMinSize(w, m.minSize);
-		else if (const auto* s0 = this->engine.window(w)) m.minSize = s0->minSize; // kept while parked
+		else if (const auto* s0 = this->engine.window(w); s0 && s0->minSize.isValid()) {
+			m.minSize = s0->minSize; // kept while parked
+			if (m.minSizeMonitor.isEmpty()) {
+				m.minSizeMonitor = key.monitor;
+				m.minSizeScale = this->geoFor(key.monitor).scale;
+			}
+		}
 		m.inEngine = true;
 		m.minimized = false;
 		m.hasTarget = false;
@@ -1193,17 +1238,25 @@ void Manager::consider(WinId w, bool fresh) {
 	bool busy = this->anims.contains(h) || this->drag.h == h || this->moveSizeWnd == h;
 	bool grace = m.placedAt && now - m.placedAt < 500;
 	if (st && st->key != key) {
-		// Workspace (virtual desktop) moves always follow. A different monitor only for a user move
-		// (Windows' Win+Shift+arrow, Win held) or when its monitor is gone: an app that moves
-		// itself (or our own animation crossing monitors) is put back by verify().
+		// Workspace (virtual desktop) moves and unplugged-monitor migrations always follow (even during
+		// busy/grace); user moves (Win held) wait for animations/grace so self-moves are put back.
 		bool wsChanged = st->key.workspace != key.workspace;
 		bool monitorGone = true;
 		for (const auto& g: this->monitorGeos()) monitorGone = monitorGone && g.name != st->key.monitor;
 		bool user = winKeyDown() && !model->isSwitchRecent(400);
-		if (wsChanged || (!busy && !grace && policy::followMonitor(false, user, monitorGone))) {
+		if (policy::shouldFollowMonitorChange(wsChanged, monitorGone, busy, grace, user)) {
 			auto old = st->key;
+			bool monChanged = old.monitor != key.monitor;
+			if (monitorGone) this->anims.remove(h);
 			this->engine.moveWindow(w, key, 0);
+			if (monChanged) this->refreshMinSizeFor(w, key.monitor, true);
+			if (st->floating && monitorGone) {
+				auto clamped = policy::clampFloatRect(st->floatRect, this->geoFor(key.monitor).work);
+				this->engine.setFloatRect(w, clamped);
+				this->applyFloat.insert(h);
+			}
 			m.hasTarget = false;
+			if (monChanged) this->notifyState(w);
 			this->markDirty(old);
 			this->treeLog(w, QString("moved from %1 to %2 (%3)")
 			                     .arg(keyText(old), keyText(key),
@@ -1212,6 +1265,12 @@ void Manager::consider(WinId w, bool fresh) {
 	}
 	// User maximize on a tiled window = Hyprland fullscreen 1 (Windows draws it; we do not fight).
 	st = this->engine.window(w);
+	if (st && !st->floating && !m.viaHelper) {
+		const auto targetGeo = this->geoFor(st->key.monitor);
+		if (m.minSizeMonitor != st->key.monitor || std::abs(m.minSizeScale - targetGeo.scale) > 1e-3) {
+			this->refreshMinSizeFor(w, st->key.monitor, true);
+		}
+	}
 	if (st && !st->floating) {
 		if (traits.maximized && st->fullscreen < 0) {
 			this->engine.setFullscreen(w, 1);
@@ -1299,6 +1358,8 @@ void Manager::verify(WinId w) {
 		m.fights.clear();
 		if (need == m.minSize) return; // already known; the layout could not give more
 		m.minSize = need;
+		m.minSizeMonitor = st->key.monitor;
+		m.minSizeScale = g0.scale;
 		qCInfo(logWm).noquote() << QString("tiling %1 (%2): its minimum size (%3x%4) is larger than its tile (%5x%6) (refused twice); moving the split so it fits")
 		                               .arg(app, desktop::hwndAddress(w))
 		                               .arg(actual.width()).arg(actual.height()).arg(m.target.width()).arg(m.target.height());
@@ -1371,7 +1432,9 @@ QList<Manager::MonitorGeo> Manager::monitorGeos() const {
 	);
 	for (const auto& m: DesktopModel::instance()->monitors()) {
 		MonitorGeo g;
+		g.id = m.id;
 		g.name = m.name;
+		g.description = m.description;
 		for (const auto& f: found)
 			if (f.dev.compare(m.description, Qt::CaseInsensitive) == 0) g.hmon = f.h;
 		if (!g.hmon) {
@@ -1392,6 +1455,85 @@ QList<Manager::MonitorGeo> Manager::monitorGeos() const {
 		out.append(g);
 	}
 	return out;
+}
+
+QList<policy::MonitorArea> Manager::monitorAreas() const {
+	QList<policy::MonitorArea> areas;
+	for (const auto& g: this->monitorGeos()) {
+		areas.append({g.id, g.name, g.description, g.monitor, g.work, g.scale});
+	}
+	return areas;
+}
+
+void Manager::resetMinSizeFor(WinId w) {
+	this->engine.setMinSize(w, QSize());
+	if (auto it = this->wins.find(toHwnd(w)); it != this->wins.end()) {
+		it->minSize = QSize();
+		it->minSizeMonitor.clear();
+		it->minSizeScale = 0.0;
+		it->probe = {};
+		it->fights.clear();
+		it->fitted = false;
+	}
+}
+
+void Manager::refreshMinSizeFor(WinId w, const QString& targetMon, bool queryIfOnTarget) {
+	this->resetMinSizeFor(w);
+	if (!queryIfOnTarget) return;
+	HWND h = toHwnd(w);
+	auto it = this->wins.find(h);
+	const auto* st = this->engine.window(w);
+	if (it == this->wins.end() || !st || st->floating || it->viaHelper || !IsWindow(h)) return;
+	const auto geo = this->geoFor(targetMon);
+	if (!geo.hmon) return;
+	HMONITOR actualMon = MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST);
+	double actualScale = geo.scale;
+	if (actualMon) {
+		UINT dx = 96, dy = 96;
+		if (SUCCEEDED(GetDpiForMonitor(actualMon, MDT_EFFECTIVE_DPI, &dx, &dy)) && dx > 0) actualScale = dx / 96.0;
+	}
+	if (actualMon != geo.hmon && std::abs(actualScale - geo.scale) >= 1e-3) return;
+	it->minSize = askMinSize(h, geo.work.size());
+	it->minSizeMonitor = targetMon;
+	it->minSizeScale = geo.scale;
+	if (it->minSize.isValid()) this->engine.setMinSize(w, it->minSize);
+}
+
+void Manager::onMonitorsOrDpiChanged() {
+	auto* m = DesktopModel::instance();
+	auto geos = this->monitorGeos();
+	QSet<QString> activeMonitors;
+	QSet<QString> dpiChangedMonitors;
+	QHash<QString, double> nextScales;
+	for (const auto& g: geos) {
+		activeMonitors.insert(g.name);
+		nextScales.insert(g.name, g.scale);
+		auto oldIt = this->monitorScales.constFind(g.name);
+		if (oldIt != this->monitorScales.constEnd() && std::abs(*oldIt - g.scale) > 1e-3) {
+			dpiChangedMonitors.insert(g.name);
+		}
+	}
+	this->monitorScales = nextScales;
+
+	for (auto it = this->wins.begin(); it != this->wins.end(); ++it) {
+		WinId w = toId(it.key());
+		const auto* st = this->engine.window(w);
+		if (st && (dpiChangedMonitors.contains(st->key.monitor) || !activeMonitors.contains(st->key.monitor))) {
+			this->resetMinSizeFor(w);
+			it->hasTarget = false;
+		}
+	}
+	for (auto h: m->windowOrder()) this->consider(h, false);
+	this->engine.pruneMissingMonitors(activeMonitors);
+	for (auto it = this->parkedAt.begin(); it != this->parkedAt.end();) {
+		if (!this->engine.isParked(toId(it.key()))) {
+			this->parkedDecision.remove(it.key());
+			it = this->parkedAt.erase(it);
+		} else {
+			++it;
+		}
+	}
+	this->markAllDirty();
 }
 
 Manager::MonitorGeo Manager::geoFor(const QString& name) const {
@@ -1762,12 +1904,28 @@ void Manager::keepUntiledAboveTiles(bool fromPoll) {
 	if (!this->started || desktop::renderMode()) return;
 	auto* model = DesktopModel::instance();
 	int cur = model->currentWorkspace();
-	bool gameMode = QCoreApplication::instance() && QCoreApplication::instance()->property("_dsGameMode").toBool();
+	const auto geos = this->monitorGeos();
+
+	QSet<HMONITOR> fsHmons;
 	QSet<QString> fsMonitors;
+	auto markFsMonitor = [&](HMONITOR hmon, const QString& name) {
+		if (hmon) fsHmons.insert(hmon);
+		if (!name.isEmpty()) fsMonitors.insert(name);
+		for (const auto& g: geos) {
+			if ((hmon && g.hmon == hmon) || (!name.isEmpty() && g.name == name)) {
+				if (g.hmon) fsHmons.insert(g.hmon);
+				fsMonitors.insert(g.name);
+			}
+		}
+	};
+	for (const auto& g: geos) {
+		if (g.hmon && gamemode::isMonitorFullscreen(g.hmon)) markFsMonitor(g.hmon, g.name);
+	}
 	for (auto it = this->wins.cbegin(); it != this->wins.cend(); ++it) {
 		const auto* st = it->inEngine ? this->engine.window(toId(it.key())) : nullptr;
-		if (st && st->key.workspace == cur && st->fullscreen == 0 && IsWindowVisible(it.key()) && !IsIconic(it.key()))
-			fsMonitors.insert(st->key.monitor);
+		if (st && st->key.workspace == cur && st->fullscreen == 0 && IsWindowVisible(it.key()) && !IsIconic(it.key())) {
+			markFsMonitor(MonitorFromWindow(it.key(), MONITOR_DEFAULTTONULL), st->key.monitor);
+		}
 	}
 	if (HWND fg = GetForegroundWindow()) {
 		HWND fgRoot = GetAncestor(fg, GA_ROOT);
@@ -1781,7 +1939,7 @@ void Manager::keepUntiledAboveTiles(bool fromPoll) {
 					GetWindowRect(fgRoot, &wr);
 					if (GetMonitorInfoW(mon, &mi) && wr.left <= mi.rcMonitor.left && wr.top <= mi.rcMonitor.top &&
 					    wr.right >= mi.rcMonitor.right && wr.bottom >= mi.rcMonitor.bottom)
-						gameMode = true;
+						markFsMonitor(mon, {});
 				}
 			}
 		}
@@ -1793,8 +1951,9 @@ void Manager::keepUntiledAboveTiles(bool fromPoll) {
 		auto& m = it.value();
 		if (!IsWindow(h)) continue;
 		const auto* st = m.inEngine ? this->engine.window(toId(h)) : nullptr;
+		const bool monFs = st && (fsMonitors.contains(st->key.monitor) || fsHmons.contains(MonitorFromWindow(h, MONITOR_DEFAULTTONULL)));
 		bool wantTopmost = st && st->floating && st->fullscreen < 0 && st->key.workspace == cur && !m.minimized && !IsIconic(h) &&
-		                   IsWindowVisible(h) && !gameMode && !fsMonitors.contains(st->key.monitor);
+		                   IsWindowVisible(h) && !monFs;
 		if (wantTopmost) {
 			if (!m.origTopmost && !m.viaHelper && !(GetWindowLongPtrW(h, GWL_EXSTYLE) & WS_EX_TOPMOST)) {
 				if (SetWindowPos(h, HWND_TOPMOST, 0, 0, 0, 0,
@@ -1819,32 +1978,39 @@ void Manager::keepUntiledAboveTiles(bool fromPoll) {
 	}
 
 	if (promotedAny) this->zOrderDirty = true;
-	if (gameMode) return;
 
 	const qint64 now = this->clock.elapsed();
 	if (fromPoll && !this->zOrderDirty && (now - this->lastZOrderScanAt) < 4500) return;
 	this->zOrderDirty = false;
 	this->lastZOrderScanAt = now;
 
-	QSet<WinId> tiledSet;
+	QHash<HMONITOR, QSet<WinId>> tiledByMon;
 	for (auto it = this->wins.cbegin(); it != this->wins.cend(); ++it) {
 		const auto* st = it->inEngine ? this->engine.window(toId(it.key())) : nullptr;
-		if (st && !st->floating && st->fullscreen < 0 && st->key.workspace == cur && !IsIconic(it.key()) && IsWindowVisible(it.key()) &&
-		    !fsMonitors.contains(st->key.monitor))
-			tiledSet.insert(toId(it.key()));
+		if (!st || st->floating || st->fullscreen >= 0 || st->key.workspace != cur || IsIconic(it.key()) || !IsWindowVisible(it.key()))
+			continue;
+		if (fsMonitors.contains(st->key.monitor)) continue;
+		HMONITOR mon = this->geoFor(st->key.monitor).hmon;
+		if (!mon) mon = MonitorFromWindow(it.key(), MONITOR_DEFAULTTONEAREST);
+		if (mon && !fsHmons.contains(mon)) tiledByMon[mon].insert(toId(it.key()));
 	}
 
-	QSet<WinId> untiledSet;
+	QHash<HMONITOR, QSet<WinId>> untiledByMon;
 	for (HWND eh: this->elevatedSkipped) {
 		const auto* info = model->window(toId(eh));
-		if (IsWindow(eh) && IsWindowVisible(eh) && !IsIconic(eh) && (!info || info->workspace == cur))
-			untiledSet.insert(toId(eh));
+		if (IsWindow(eh) && IsWindowVisible(eh) && !IsIconic(eh) && (!info || info->workspace == cur)) {
+			if (HMONITOR mon = MonitorFromWindow(eh, MONITOR_DEFAULTTONEAREST); mon && !fsHmons.contains(mon))
+				untiledByMon[mon].insert(toId(eh));
+		}
 	}
 	for (auto it = this->wins.cbegin(); it != this->wins.cend(); ++it) {
 		const auto* st = it->inEngine ? this->engine.window(toId(it.key())) : nullptr;
 		if (st && st->floating && st->fullscreen < 0 && st->key.workspace == cur && !IsIconic(it.key()) && IsWindowVisible(it.key()) &&
-		    !(GetWindowLongPtrW(it.key(), GWL_EXSTYLE) & WS_EX_TOPMOST))
-			untiledSet.insert(toId(it.key()));
+		    !(GetWindowLongPtrW(it.key(), GWL_EXSTYLE) & WS_EX_TOPMOST) && !fsMonitors.contains(st->key.monitor)) {
+			HMONITOR mon = this->geoFor(st->key.monitor).hmon;
+			if (!mon) mon = MonitorFromWindow(it.key(), MONITOR_DEFAULTTONEAREST);
+			if (mon && !fsHmons.contains(mon)) untiledByMon[mon].insert(toId(it.key()));
+		}
 	}
 
 	QSet<HWND> panelHwnds;
@@ -1866,12 +2032,13 @@ void Manager::keepUntiledAboveTiles(bool fromPoll) {
 	struct ScanCtx {
 		const QHash<HWND, Managed>* wins;
 		const QSet<HWND>* panelHwnds;
+		const QSet<HMONITOR>* fsHmons;
 		DWORD selfPid;
 		QString appDir;
 		HWND fgRoot;
 		DWORD fgPid;
 		int curWs;
-		QSet<WinId>* untiled;
+		QHash<HMONITOR, QSet<WinId>>* untiledByMon;
 		QHash<DWORD, bool> studioPids;
 		QList<WinId> zOrder;
 		QList<WinId> topmostZOrder;
@@ -1898,7 +2065,7 @@ void Manager::keepUntiledAboveTiles(bool fromPoll) {
 			this->studioPids.insert(pid, match);
 			return match;
 		}
-	} sctx {&this->wins, &panelHwnds, GetCurrentProcessId(), QCoreApplication::applicationDirPath(), fgRootNow, fgPidNow, cur, &untiledSet};
+	} sctx {&this->wins, &panelHwnds, &fsHmons, GetCurrentProcessId(), QCoreApplication::applicationDirPath(), fgRootNow, fgPidNow, cur, &untiledByMon};
 
 	EnumWindows(
 	    [](HWND h, LPARAM raw) -> BOOL {
@@ -1908,27 +2075,37 @@ void Manager::keepUntiledAboveTiles(bool fromPoll) {
 		    DWORD pid = 0;
 		    GetWindowThreadProcessId(h, &pid);
 		    const WinId wid = reinterpret_cast<WinId>(h);
+		    HMONITOR hmon = MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST);
+		    const bool monFs = hmon && s->fsHmons->contains(hmon);
 		    if (ex & WS_EX_TOPMOST) {
 			    if (pid == s->selfPid) {
 				    if (s->panelHwnds->contains(h)) {
-					    s->panelTopmostSet.insert(wid);
-					    s->panelTopmostList.append(h);
-					    s->topmostZOrder.append(wid);
+					    if (!monFs) {
+						    s->panelTopmostSet.insert(wid);
+						    s->panelTopmostList.append(h);
+						    s->topmostZOrder.append(wid);
+					    }
 				    } else if (!(ex & WS_EX_TOOLWINDOW) && !(ex & WS_EX_NOACTIVATE)) {
 					    DWORD cloaked = 0;
 					    if (FAILED(DwmGetWindowAttribute(h, DWMWA_CLOAKED, &cloaked, sizeof(cloaked))) || cloaked == 0) {
-						    s->protectedTopSet.insert(wid);
-						    s->topmostZOrder.append(wid);
+						    if (!monFs) {
+							    s->protectedTopSet.insert(wid);
+							    s->topmostZOrder.append(wid);
+						    }
 					    }
 				    }
 			    } else if (s->wins->contains(h)) {
-				    s->managedTopmostSet.insert(wid);
-				    s->topmostZOrder.append(wid);
+				    if (!monFs) {
+					    s->managedTopmostSet.insert(wid);
+					    s->topmostZOrder.append(wid);
+				    }
 			    } else if (!(ex & WS_EX_TOOLWINDOW) && !(ex & WS_EX_NOACTIVATE) && s->isStudioPid(pid)) {
 				    DWORD cloaked = 0;
 				    if (FAILED(DwmGetWindowAttribute(h, DWMWA_CLOAKED, &cloaked, sizeof(cloaked))) || cloaked == 0) {
-					    s->protectedTopSet.insert(wid);
-					    s->topmostZOrder.append(wid);
+					    if (!monFs) {
+						    s->protectedTopSet.insert(wid);
+						    s->topmostZOrder.append(wid);
+					    }
 				    }
 			    }
 			    return TRUE;
@@ -1937,22 +2114,23 @@ void Manager::keepUntiledAboveTiles(bool fromPoll) {
 		    if (s->wins->contains(h) || (ex & WS_EX_TOOLWINDOW) || (ex & WS_EX_NOACTIVATE)) return TRUE;
 		    DWORD cloaked = 0;
 		    if (SUCCEEDED(DwmGetWindowAttribute(h, DWMWA_CLOAKED, &cloaked, sizeof(cloaked))) && cloaked != 0) return TRUE;
+		    if (monFs || !hmon) return TRUE;
 		    if (pid == s->selfPid) {
 			    if (!s->panelHwnds->contains(h)) {
 				    s->protectedNonTopmost.append(h);
-				    s->untiled->insert(wid);
+				    (*s->untiledByMon)[hmon].insert(wid);
 			    }
 			    return TRUE;
 		    }
 		    if (s->isStudioPid(pid)) {
-			    s->untiled->insert(wid);
+			    (*s->untiledByMon)[hmon].insert(wid);
 			    const bool studioDialogActive = s->fgRoot && (GetWindow(s->fgRoot, GW_OWNER) == h || s->fgPid == pid);
 			    if (!studioDialogActive) s->protectedNonTopmost.append(h);
 			    return TRUE;
 		    }
 		    HWND owner = GetWindow(h, GW_OWNER);
 		    if (owner && s->wins->contains(owner)) {
-			    s->untiled->insert(wid);
+			    (*s->untiledByMon)[hmon].insert(wid);
 			    return TRUE;
 		    }
 		    wchar_t cls[64] {};
@@ -1960,7 +2138,7 @@ void Manager::keepUntiledAboveTiles(bool fromPoll) {
 		    auto c = QString::fromWCharArray(cls);
 		    if (c == "#32770" || c == "OperationStatusWindow") {
 			    int ws = DesktopModel::instance()->workspaceOf(reinterpret_cast<quintptr>(h));
-			    if (ws <= 0 || ws == s->curWs) s->untiled->insert(wid);
+			    if (ws <= 0 || ws == s->curWs) (*s->untiledByMon)[hmon].insert(wid);
 		    }
 		    return TRUE;
 	    },
@@ -1968,7 +2146,7 @@ void Manager::keepUntiledAboveTiles(bool fromPoll) {
 	);
 
 	// Keep Nexus (ownProcess FloatingWindow) and Studio.exe promoted above managed windows,
-	// while keeping topmost PanelWindows above both.
+	// while keeping topmost PanelWindows above both (scoped off fullscreen monitors).
 	for (auto it = sctx.protectedNonTopmost.crbegin(); it != sctx.protectedNonTopmost.crend(); ++it) {
 		HWND ph = *it;
 		if (SetWindowPos(ph, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER)) {
@@ -2001,17 +2179,23 @@ void Manager::keepUntiledAboveTiles(bool fromPoll) {
 		}
 	}
 
-	if (tiledSet.isEmpty()) return;
-	WinId lowestUntiled = 0;
-	auto tilesAbove = policy::tilesAboveLowestUntiled(sctx.zOrder, tiledSet, untiledSet, &lowestUntiled);
-	if (!lowestUntiled || tilesAbove.isEmpty()) return;
-	HWND anchor = toHwnd(lowestUntiled);
-	for (WinId tw: tilesAbove) {
-		HWND th = toHwnd(tw);
-		auto mit = this->wins.find(th);
-		if (mit != this->wins.end() && mit->viaHelper) continue;
-		if (SetWindowPos(th, anchor, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_ASYNCWINDOWPOS))
-			anchor = th;
+	for (auto monIt = tiledByMon.cbegin(); monIt != tiledByMon.cend(); ++monIt) {
+		const HMONITOR mon = monIt.key();
+		if (fsHmons.contains(mon)) continue;
+		const auto& tSet = monIt.value();
+		const auto uSet = untiledByMon.value(mon);
+		if (tSet.isEmpty() || uSet.isEmpty()) continue;
+		WinId lowestUntiled = 0;
+		auto tilesAbove = policy::tilesAboveLowestUntiled(sctx.zOrder, tSet, uSet, &lowestUntiled);
+		if (!lowestUntiled || tilesAbove.isEmpty()) continue;
+		HWND anchor = toHwnd(lowestUntiled);
+		for (WinId tw: tilesAbove) {
+			HWND th = toHwnd(tw);
+			auto mit = this->wins.find(th);
+			if (mit != this->wins.end() && mit->viaHelper) continue;
+			if (SetWindowPos(th, anchor, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_ASYNCWINDOWPOS))
+				anchor = th;
+		}
 	}
 }
 
@@ -2050,10 +2234,10 @@ WinId Manager::resolveWindow(const QString& argIn) const {
 
 int Manager::dispatch(const QString& nameIn, const QString& arg) {
 	auto name = nameIn.toLower();
-	static const QSet<QString> handled {"movefocus", "movewindow", "swapwindow", "togglefloating", "setfloating", "settiled",
-	                                    "fullscreen", "fullscreenstate", "pseudo", "togglesplit", "swapsplit", "splitratio",
-	                                    "layoutmsg", "resizeactive", "moveactive", "centerwindow", "resizewindowpixel",
-	                                    "movewindowpixel"};
+	static const QSet<QString> handled {"movefocus", "movewindow", "swapwindow", "focusmonitor", "movecurrentworkspacetomonitor",
+	                                    "swapactiveworkspaces", "togglefloating", "setfloating", "settiled", "fullscreen",
+	                                    "fullscreenstate", "pseudo", "togglesplit", "swapsplit", "splitratio", "layoutmsg",
+	                                    "resizeactive", "moveactive", "centerwindow", "resizewindowpixel", "movewindowpixel"};
 	if (!handled.contains(name)) return -1;
 	if (desktop::renderMode()) return 0;
 	auto w = this->resolveWindow(arg);
@@ -2062,6 +2246,9 @@ int Manager::dispatch(const QString& nameIn, const QString& arg) {
 	auto dirOf = [&](Dir* d) { return parseDir(arg.section(',', 0, 0), d); };
 	Dir d {};
 	if (name == "movefocus") return dirOf(&d) && this->focusDir(w, d) ? 1 : 0;
+	if (name == "focusmonitor") return this->focusMonitor(arg) ? 1 : 0;
+	if (name == "movecurrentworkspacetomonitor") return this->moveCurrentWorkspaceToMonitor(arg) ? 1 : 0;
+	if (name == "swapactiveworkspaces") return this->swapActiveWorkspaces(arg) ? 1 : 0;
 	if (!st || !this->wins.contains(h)) {
 		desktop::logOnce("tiling-unmanaged:" + name, "tiling: " + name + " ignored (the active window is not managed)");
 		return 0;
@@ -2071,7 +2258,11 @@ int Manager::dispatch(const QString& nameIn, const QString& arg) {
 		if (ok) this->treeLog(w, QString("dispatcher %1 %2").arg(name, arg.trimmed()));
 		return ok ? 1 : 0;
 	};
-	if (name == "movewindow") return logged(dirOf(&d) && this->moveDir(w, d, false));
+	if (name == "movewindow") {
+		auto first = arg.section(',', 0, 0).trimmed();
+		if (first.startsWith("mon:", Qt::CaseInsensitive)) return logged(this->moveWindowToMonitor(w, first.mid(4).trimmed()));
+		return logged(dirOf(&d) && this->moveDir(w, d, false));
+	}
 	if (name == "swapwindow") return logged(dirOf(&d) && this->moveDir(w, d, true));
 	if (name == "togglefloating") return logged(this->floatToggle(w, -1));
 	if (name == "setfloating") return logged(this->floatToggle(w, 1));
@@ -2158,12 +2349,148 @@ bool Manager::fullscreen(WinId w, int mode) {
 	return true;
 }
 
+bool Manager::moveWindowToMonitor(WinId w, const QString& targetMon) {
+	const auto* st = this->engine.window(w);
+	auto h = toHwnd(w);
+	if (!st || !this->wins.contains(h)) return false;
+	const auto areas = this->monitorAreas();
+	auto resolved = policy::resolveMonitorTarget(targetMon, st->key.monitor, areas);
+	if (resolved.isEmpty() || resolved == st->key.monitor) return false;
+	auto oldKey = st->key;
+	WsKey newKey {oldKey.workspace, resolved};
+	if (st->floating) {
+		auto clamped = policy::clampFloatRect(st->floatRect, this->geoFor(resolved).work);
+		this->engine.setFloatRect(w, clamped);
+		this->applyFloat.insert(h);
+	} else if (IsZoomed(h)) {
+		this->sysShow(h, SW_RESTORE);
+		this->wins[h].maximizedFs = false;
+	}
+	this->engine.moveWindow(w, newKey, 0);
+	this->refreshMinSizeFor(w, resolved, true);
+	this->wins[h].hasTarget = false;
+	this->notifyState(w);
+	this->markDirty(oldKey);
+	this->markDirty(newKey);
+	return true;
+}
+
+bool Manager::focusMonitor(const QString& target) {
+	auto* model = DesktopModel::instance();
+	const auto areas = this->monitorAreas();
+	if (areas.isEmpty()) return false;
+	QString curName;
+	for (const auto& a: areas) {
+		if (a.id == model->focusedMonitor()) {
+			curName = a.name;
+			break;
+		}
+	}
+	if (curName.isEmpty()) {
+		if (const auto* st = this->engine.window(this->focused())) curName = st->key.monitor;
+		else curName = areas.first().name;
+	}
+	int targetId = 0;
+	auto targetName = policy::resolveMonitorTarget(target, curName, areas, &targetId);
+	if (targetName.isEmpty()) return false;
+	model->setFocusedMonitor(targetId);
+
+	int curWs = model->currentWorkspace();
+	struct FindTop {
+		const Manager* mgr;
+		int curWs;
+		QString targetName;
+		WinId top = 0;
+		WinId topFs = 0;
+	} ctx {this, curWs, targetName};
+	EnumWindows(
+	    [](HWND h, LPARAM raw) -> BOOL {
+		    auto* c = reinterpret_cast<FindTop*>(raw);
+		    if (!IsWindowVisible(h) || IsIconic(h)) return TRUE;
+		    WinId id = toId(h);
+		    const auto* st = c->mgr->engine.window(id);
+		    if (!st || st->key.workspace != c->curWs || st->key.monitor != c->targetName) return TRUE;
+		    if (st->fullscreen >= 0 && !c->topFs) c->topFs = id;
+		    if (!c->top) c->top = id;
+		    return TRUE;
+	    },
+	    reinterpret_cast<LPARAM>(&ctx)
+	);
+	WinId pick = ctx.topFs ? ctx.topFs : ctx.top;
+	if (!pick) {
+		auto onMon = this->engine.windowsOn(WsKey {curWs, targetName});
+		for (WinId id: onMon) {
+			HWND wh = toHwnd(id);
+			if (IsWindow(wh) && IsWindowVisible(wh) && !IsIconic(wh)) {
+				pick = id;
+				break;
+			}
+		}
+	}
+	if (pick) this->focusWin(pick);
+	return true;
+}
+
+bool Manager::moveCurrentWorkspaceToMonitor(const QString& target) {
+	auto* model = DesktopModel::instance();
+	const auto areas = this->monitorAreas();
+	if (areas.isEmpty()) return false;
+	QString srcName;
+	for (const auto& a: areas) {
+		if (a.id == model->focusedMonitor()) {
+			srcName = a.name;
+			break;
+		}
+	}
+	if (srcName.isEmpty()) {
+		if (const auto* st = this->engine.window(this->focused())) srcName = st->key.monitor;
+		else srcName = areas.first().name;
+	}
+	int dstId = 0;
+	auto dstName = policy::resolveMonitorTarget(target, srcName, areas, &dstId);
+	if (dstName.isEmpty() || dstName == srcName) return false;
+	const int cur = model->currentWorkspace();
+	const auto list = this->engine.windowsOn(WsKey {cur, srcName});
+	for (WinId win: list) this->moveWindowToMonitor(win, dstName);
+	model->setFocusedMonitor(dstId);
+	this->markDirty(WsKey {cur, srcName});
+	this->markDirty(WsKey {cur, dstName});
+	return true;
+}
+
+bool Manager::swapActiveWorkspaces(const QString& arg) {
+	auto* model = DesktopModel::instance();
+	const auto areas = this->monitorAreas();
+	if (areas.size() < 2) return false;
+	const auto parts = arg.trimmed().split(QRegularExpression("[,\\s]+"), Qt::SkipEmptyParts);
+	if (parts.size() < 2) return false;
+	QString curName = areas.first().name;
+	for (const auto& a: areas) {
+		if (a.id == model->focusedMonitor()) {
+			curName = a.name;
+			break;
+		}
+	}
+	auto m1 = policy::resolveMonitorTarget(parts[0], curName, areas);
+	auto m2 = policy::resolveMonitorTarget(parts[1], curName, areas);
+	if (m1.isEmpty() || m2.isEmpty() || m1 == m2) return false;
+	const int cur = model->currentWorkspace();
+	const auto list1 = this->engine.windowsOn(WsKey {cur, m1});
+	const auto list2 = this->engine.windowsOn(WsKey {cur, m2});
+	for (WinId win: list1) this->moveWindowToMonitor(win, m2);
+	for (WinId win: list2) this->moveWindowToMonitor(win, m1);
+	this->markDirty(WsKey {cur, m1});
+	this->markDirty(WsKey {cur, m2});
+	return true;
+}
+
 bool Manager::focusDir(WinId w, Dir d) {
 	auto* model = DesktopModel::instance();
 	auto cur = model->currentWorkspace();
+	const auto areas = this->monitorAreas();
 	QList<Placement> all;
-	for (const auto& g: this->monitorGeos()) {
-		auto pl = this->engine.arrange(WsKey {cur, g.name}, g.work, g.monitor, g.scale);
+	for (const auto& g: areas) {
+		auto pl = policy::visibleMonitorPlacements(this->engine.arrange(WsKey {cur, g.name}, g.work, g.monitor, g.scale));
 		for (auto& p: pl) {
 			auto h = toHwnd(p.id);
 			if (!IsWindow(h) || IsIconic(h)) continue;
@@ -2171,14 +2498,39 @@ bool Manager::focusDir(WinId w, Dir d) {
 			all.append(p);
 		}
 	}
-	if (!w || !this->engine.contains(w)) {
-		// Nothing managed focused: pick the first window in that direction from the screen centre.
-		if (all.isEmpty()) return false;
-		return this->focusWin(all.first().id);
+	QString focusedMonName = areas.isEmpty() ? QString() : areas.first().name;
+	QRect focusedMonRect = areas.isEmpty() ? QRect() : areas.first().monitor;
+	for (const auto& a: areas) {
+		if (a.id == model->focusedMonitor()) {
+			focusedMonName = a.name;
+			focusedMonRect = a.monitor;
+			break;
+		}
 	}
-	auto n = neighbour(w, d, all);
-	if (!n) return false;
-	return this->focusWin(n);
+	const auto* st = w ? this->engine.window(w) : nullptr;
+	const bool onEmptyFocusedMon = !st || !this->wins.contains(toHwnd(w)) || (!focusedMonName.isEmpty() && st->key.monitor != focusedMonName);
+	if (onEmptyFocusedMon) {
+		if (!focusedMonRect.isValid()) return false;
+		constexpr WinId kOrigin = ~WinId(0);
+		QList<Placement> candidates = all;
+		candidates.append(Placement {kOrigin, focusedMonRect});
+		if (WinId n = neighbour(kOrigin, d, candidates)) return this->focusWin(n);
+		int adjId = 0;
+		QString adj = policy::adjacentMonitor(focusedMonName, d, areas, &adjId);
+		if (!adj.isEmpty()) {
+			model->setFocusedMonitor(adjId);
+			return true;
+		}
+		return false;
+	}
+	if (WinId n = neighbour(w, d, all)) return this->focusWin(n);
+	int adjId = 0;
+	QString adj = policy::adjacentMonitor(st->key.monitor, d, areas, &adjId);
+	if (!adj.isEmpty()) {
+		model->setFocusedMonitor(adjId);
+		return true;
+	}
+	return false;
 }
 
 bool Manager::moveDir(WinId w, Dir d, bool swapOnly) {
@@ -2191,41 +2543,21 @@ bool Manager::moveDir(WinId w, Dir d, bool swapOnly) {
 		            : d == Dir::Up   ? QString("0 -%1").arg(step) : QString("0 %1").arg(step);
 		return this->moveActive(w, arg);
 	}
-	auto geos = this->monitorGeos();
-	QList<Placement> all;
-	for (const auto& g: geos) {
-		auto pl = this->engine.arrange(WsKey {key.workspace, g.name}, g.work, g.monitor, g.scale);
-		for (const auto& p: pl)
-			if (p.tiled) all.append(p);
+	WsKey oldKey, newKey;
+	if (!policy::moveTiledDir(this->engine, w, d, swapOnly, this->monitorAreas(), &oldKey, &newKey)) return false;
+	if (oldKey.monitor != newKey.monitor) {
+		HWND h = toHwnd(w);
+		if (IsZoomed(h)) {
+			this->sysShow(h, SW_RESTORE);
+			this->wins[h].maximizedFs = false;
+		}
+		this->refreshMinSizeFor(w, newKey.monitor, true);
+		this->wins[h].hasTarget = false;
+		this->notifyState(w);
 	}
-	auto n = neighbour(w, d, all);
-	if (n) {
-		const auto* sn = this->engine.window(n);
-		auto other = sn ? sn->key : key;
-		this->engine.swap(w, n);
-		this->markDirty(key);
-		this->markDirty(other);
-		return true;
-	}
-	if (swapOnly) return false;
-	// No neighbour: to the monitor in that direction.
-	// Monitors as placements (ids = index + 1) to find the one in that direction.
-	QList<Placement> mons;
-	WinId self = 0;
-	for (qsizetype i = 0; i < geos.size(); i++) {
-		mons.append(Placement {static_cast<WinId>(i + 1), geos[i].monitor});
-		if (geos[i].name == key.monitor) self = static_cast<WinId>(i + 1);
-	}
-	auto target = self ? neighbour(self, d, mons) : 0;
-	for (qsizetype i = 0; i < geos.size(); i++) {
-		const auto& g = geos[i];
-		if (static_cast<WinId>(i + 1) != target || g.name == key.monitor) continue;
-		this->engine.moveWindow(w, WsKey {key.workspace, g.name}, 0);
-		this->markDirty(key);
-		this->markDirty(WsKey {key.workspace, g.name});
-		return true;
-	}
-	return false;
+	this->markDirty(oldKey);
+	this->markDirty(newKey);
+	return true;
 }
 
 bool Manager::resizeActive(WinId w, const QString& argIn) {
@@ -2278,9 +2610,20 @@ bool Manager::moveActive(WinId w, const QString& argIn) {
 	auto r = st->floatRect;
 	if (exact) r.moveTo(g.monitor.x() + x, g.monitor.y() + y);
 	else r.translate(x, y);
+	auto oldKey = st->key;
 	this->engine.setFloatRect(w, r);
 	this->applyFloat.insert(toHwnd(w));
-	this->markDirty(st->key);
+	auto mon = this->monitorAt(r.center());
+	if (!mon.isEmpty() && mon != oldKey.monitor) {
+		WsKey newKey {oldKey.workspace, mon};
+		this->engine.moveWindow(w, newKey, 0);
+		this->resetMinSizeFor(w);
+		this->notifyState(w);
+		this->markDirty(oldKey);
+		this->markDirty(newKey);
+		return true;
+	}
+	this->markDirty(oldKey);
 	return true;
 }
 
@@ -2312,17 +2655,18 @@ void Manager::dragStart(int button, QPoint p) {
 	in[1].ki.dwFlags = KEYEVENTF_KEYUP;
 	SendInput(2, in, sizeof(INPUT));
 	const auto* st = this->engine.window(toId(h));
+	this->focusWin(toId(h));
+	if (!st || st->fullscreen >= 0 || IsZoomed(h)) return;
 	this->drag = Drag {};
 	this->drag.h = h;
 	this->drag.button = button;
 	this->drag.start = p;
 	this->drag.last = p;
 	this->drag.startRect = frameBounds(h);
-	this->drag.tiled = st && !st->floating && st->fullscreen < 0;
+	this->drag.tiled = !st->floating && st->fullscreen < 0;
 	auto c = this->drag.startRect.center();
 	this->drag.corner = (p.x() < c.x() ? 0 : 1) + (p.y() < c.y() ? 0 : 2);
 	this->anims.remove(h);
-	this->focusWin(toId(h));
 }
 
 void Manager::dragMove(QPoint p) {
@@ -2333,7 +2677,7 @@ void Manager::dragMove(QPoint p) {
 	if (it == this->wins.end()) return;
 	auto w = toId(h);
 	const auto* st = this->engine.window(w);
-	if (!st) return;
+	if (!st || st->fullscreen >= 0 || IsZoomed(h)) return;
 	QPoint delta = p - this->drag.start;
 	if (this->drag.button == 0) {
 		auto r = this->drag.startRect.translated(delta);
@@ -2374,7 +2718,18 @@ void Manager::dragEnd(QPoint p) {
 	if (!st) return;
 	auto key = st->key;
 	if (st->floating) {
-		this->engine.setFloatRect(w, frameBounds(h));
+		auto r = frameBounds(h);
+		this->engine.setFloatRect(w, r);
+		auto mon = this->monitorAt(r.center());
+		if (mon.isEmpty()) mon = this->monitorAt(p);
+		if (!mon.isEmpty() && mon != key.monitor) {
+			WsKey newKey {key.workspace, mon};
+			this->engine.moveWindow(w, newKey, 0);
+			this->resetMinSizeFor(w);
+			this->notifyState(w);
+			this->markDirty(key);
+			this->markDirty(newKey);
+		}
 		return;
 	}
 	if (d.button == 0 && d.tiled) {
@@ -2401,14 +2756,27 @@ void Manager::dropAt(WinId w, QPoint p, const WsKey& key) {
 	if (other) {
 		// Like Hyprland: the dropped window splits the tile under the cursor on the cursor's side
 		// (left part of the tile -> left of it); the middle of the tile swaps the two.
+		const auto* stOther = this->engine.window(other);
+		const QString otherMon = stOther ? stOther->key.monitor : QString();
 		Dir side {};
 		bool edge = dropZone(rect, p, &side);
 		bool ok = edge ? this->engine.insertAt(w, other, side) : this->engine.swap(w, other);
-		if (ok)
+		if (ok) {
+			if (!otherMon.isEmpty() && otherMon != key.monitor) {
+				this->refreshMinSizeFor(w, otherMon, true);
+				this->notifyState(w);
+				if (!edge) {
+					this->refreshMinSizeFor(other, key.monitor, false);
+					this->notifyState(other);
+				}
+			}
 			this->treeLog(w, edge ? QString("dropped %1 of %2").arg(dirName(side), desktop::hwndAddress(other))
 			                      : QString("dropped onto %1: swapped").arg(desktop::hwndAddress(other)));
+		}
 	} else if (!mon.isEmpty() && mon != key.monitor) {
 		this->engine.moveWindow(w, WsKey {key.workspace, mon}, 0);
+		this->refreshMinSizeFor(w, mon, true);
+		this->notifyState(w);
 		this->treeLog(w, "dropped on monitor " + mon);
 	}
 	// Empty space / its own tile: it snaps back.
@@ -2517,6 +2885,8 @@ void Manager::checkHover() {
 		in.underManaged = st != nullptr;
 		in.underOtherWorkspace = st && st->key.workspace != DesktopModel::instance()->currentWorkspace();
 	}
+	HMONITOR underMon = root ? MonitorFromWindow(root, MONITOR_DEFAULTTONEAREST) : nullptr;
+	HMONITOR fgMon = fgRoot ? MonitorFromWindow(fgRoot, MONITOR_DEFAULTTONEAREST) : nullptr;
 	if (fgRoot) {
 		DWORD fpid = 0;
 		DWORD tid = GetWindowThreadProcessId(fgRoot, &fpid);
@@ -2551,14 +2921,15 @@ void Manager::checkHover() {
 			}
 			HWND owner = GetWindow(fgRoot, GW_OWNER);
 			bool ownedByUnder = root && (owner == root || GetAncestor(fgRoot, GA_ROOTOWNER) == root);
-			in.foregroundUnmanaged = policy::foregroundBlocksHover(QString::fromWCharArray(clsBuf), fgApp, fgStyle, fgMax, coversMon, ownedByUnder);
-		} else if (const auto* fs = this->engine.window(toId(fgRoot)); fs && fs->fullscreen == 0) {
+			in.foregroundUnmanaged = policy::foregroundBlocksHover(QString::fromWCharArray(clsBuf), fgApp, fgStyle, fgMax,
+			                                                       coversMon && fgMon == underMon, ownedByUnder);
+		} else if (const auto* fs = this->engine.window(toId(fgRoot)); fs && fs->fullscreen == 0 && fgMon == underMon) {
 			in.foregroundFullscreen = true;
 		}
 	}
 	QUERY_USER_NOTIFICATION_STATE qs {};
 	if (SUCCEEDED(SHQueryUserNotificationState(&qs))) in.quns = static_cast<int>(qs);
-	if (auto* app = QCoreApplication::instance()) in.gameMode = app->property("_dsGameMode").toBool();
+	in.gameMode = underMon && gamemode::isMonitorFullscreen(underMon);
 	if (const char* why = policy::hoverSkipReason(in)) {
 		// The frequent, obvious ones are not worth a line.
 		if (!in.underIsForeground && !in.buttonsHeld && !in.dragOrMoveSize && !in.nothingUnder) this->hoverLog(why, root, false);
@@ -2597,7 +2968,21 @@ void Manager::onMoveSize(DWORD event, HWND h) {
 	if (!st) return;
 	auto now = frameBounds(h);
 	if (st->floating) {
+		auto key = st->key;
 		this->engine.setFloatRect(w, now);
+		auto mon = this->monitorAt(now.center());
+		if (mon.isEmpty()) {
+			POINT cur {};
+			if (GetCursorPos(&cur)) mon = this->monitorAt(QPoint(cur.x, cur.y));
+		}
+		if (!mon.isEmpty() && mon != key.monitor) {
+			WsKey newKey {key.workspace, mon};
+			this->engine.moveWindow(w, newKey, 0);
+			this->resetMinSizeFor(w);
+			this->notifyState(w);
+			this->markDirty(key);
+			this->markDirty(newKey);
+		}
 		return;
 	}
 	auto key = st->key;
@@ -2645,7 +3030,7 @@ LRESULT Manager::onMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 		if (wp == SPI_SETWORKAREA) this->markAllDirty();
 		break;
 	case WM_DISPLAYCHANGE:
-	case WM_DPICHANGED: this->markAllDirty(); break;
+	case WM_DPICHANGED: this->onMonitorsOrDpiChanged(); break;
 	default: break;
 	}
 	return DefWindowProcW(hwnd, msg, wp, lp);

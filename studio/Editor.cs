@@ -27,9 +27,15 @@ namespace DesktopStudio
         Forms.Screen[] monitors;
         private bool building;
         readonly List<Tuple<string,int,int,double>> displaySizes=new List<Tuple<string,int,int,double>>();
+        readonly List<int> displayOrdinals=new List<int>();
         readonly Dictionary<string,PreviewDisplayAreas> displayAreas=new Dictionary<string,PreviewDisplayAreas>(StringComparer.OrdinalIgnoreCase);
         readonly Dictionary<string,MonitorContact> displaySides=new Dictionary<string,MonitorContact>(StringComparer.OrdinalIgnoreCase);
         readonly Action<int> publishInspectorDemand;
+        System.Windows.Interop.HwndSource displaySource;
+        System.Windows.Interop.HwndSourceHook displayHook;
+        bool displayRefreshQueued,displayRefreshKeepOnScreen;
+        internal Window ActiveWindow{get{return live!=null && live.Window!=null?live.Window:window;}}
+        internal IntPtr ActiveWindowHandle{get{return new System.Windows.Interop.WindowInteropHelper(ActiveWindow).Handle;}}
         internal Editor(Window window,string profile,bool test,Action<int> publishInspectorDemand=null)
         {
             this.window=window;this.path=profile;this.backup=profile+".lastgood";this.test=test;
@@ -37,7 +43,7 @@ namespace DesktopStudio
             this.publishInspectorDemand=publishInspectorDemand;
             layout=Format.Preset(Format.Presets[0]);
             LoadInitial();
-            try{monitors=Forms.Screen.AllScreens.OrderByDescending(s=>s.Primary).ThenBy(s=>s.DeviceName).ToArray();}catch{monitors=new Forms.Screen[0];}
+            LoadMonitors();
             RegisterDisplays();
             Get<ComboBox>("Displays").SelectionChanged+=delegate{if(!building){RefreshPreviewTaskCount();Refresh();}};
             Get<TextBox>("Filter").TextChanged+=delegate{Library();};
@@ -64,13 +70,32 @@ namespace DesktopStudio
                 if(Shortcut(e.Key==Key.System?e.SystemKey:e.Key,Keyboard.Modifiers,Keyboard.FocusedElement))e.Handled=true;
             };
             window.PreviewKeyUp+=delegate(object sender,KeyEventArgs e){if(drag!=null && UpdateGuideModifier(e))e.Handled=true;};
-            window.Closed+=delegate{if(clockTimer!=null)clockTimer.Stop();if(watch!=null)watch.Dispose();if(reloadTimer!=null)reloadTimer.Stop();StopMediaWatch();if(!test){SystemEvents.DisplaySettingsChanged-=DisplayChanged;SystemEvents.UserPreferenceChanged-=WorkAreaChanged;}};
+            window.Closed+=delegate{
+                if(clockTimer!=null)clockTimer.Stop();if(watch!=null)watch.Dispose();if(reloadTimer!=null)reloadTimer.Stop();StopMediaWatch();
+                if(displaySource!=null && !displaySource.IsDisposed && displayHook!=null)displaySource.RemoveHook(displayHook);
+                displaySource=null;
+                if(!test){SystemEvents.DisplaySettingsChanged-=DisplayChanged;SystemEvents.UserPreferenceChanged-=WorkAreaChanged;}
+            };
             HookNavigation();
             InstallAccessibility();
             Library();Refresh();
             // App themes are on by default: bring Discord and Spotify in line with the palette at start.
             SyncAppThemes();
             if(!test){Watch();SystemEvents.DisplaySettingsChanged+=DisplayChanged;SystemEvents.UserPreferenceChanged+=WorkAreaChanged;
+                window.DpiChanged+=delegate{QueueDisplayRefresh(false);};
+                displayHook=(IntPtr hwnd,int msg,IntPtr wp,IntPtr lp,ref bool handled)=>{
+                    if(msg==0x007E)QueueDisplayRefresh(true); // WM_DISPLAYCHANGE
+                    return IntPtr.Zero;
+                };
+                Action attachDisplayHook=()=>{
+                    var hwnd=new System.Windows.Interop.WindowInteropHelper(window).Handle;
+                    if(hwnd!=IntPtr.Zero && displaySource==null){
+                        displaySource=System.Windows.Interop.HwndSource.FromHwnd(hwnd);
+                        if(displaySource!=null)displaySource.AddHook(displayHook);
+                    }
+                };
+                if(new System.Windows.Interop.WindowInteropHelper(window).Handle!=IntPtr.Zero)attachDisplayHook();
+                else window.SourceInitialized+=delegate{attachDisplayHook();};
                 window.Loaded+=StartDockOnLoad;
                 clockTimer=new DispatcherTimer();clockTimer.Tick+=delegate{RefreshClockPreviews();};
                 window.IsVisibleChanged+=delegate{
@@ -118,12 +143,36 @@ namespace DesktopStudio
         }
         [System.Runtime.InteropServices.DllImport("user32.dll")] static extern IntPtr MonitorFromPoint(System.Drawing.Point pt,uint flags);
         [System.Runtime.InteropServices.DllImport("shcore.dll")] static extern int GetDpiForMonitor(IntPtr h,int type,out uint x,out uint y);
+        void LoadMonitors()
+        {
+            try{monitors=Forms.Screen.AllScreens.OrderByDescending(s=>s.Primary).ThenBy(s=>s.DeviceName,StringComparer.Ordinal).ToArray();}
+            catch{monitors=new Forms.Screen[0];}
+        }
+        void QueueDisplayRefresh(bool keepOnScreen)
+        {
+            if(test)return;
+            if(keepOnScreen)displayRefreshKeepOnScreen=true;
+            if(displayRefreshQueued)return;
+            displayRefreshQueued=true;
+            window.Dispatcher.BeginInvoke((Action)delegate{
+                bool keep=displayRefreshKeepOnScreen;
+                displayRefreshQueued=false;displayRefreshKeepOnScreen=false;
+                RefreshDisplays(keep);
+            });
+        }
+        void RefreshDisplays(bool keepOnScreen=false)
+        {
+            ContentResizeMetrics.Invalidate();inventoryRequested=false;
+            LoadMonitors();RegisterDisplays();
+            if(keepOnScreen && !test)EditorPlacement.KeepOnScreen(window);
+            Refresh();
+        }
         void RegisterDisplays()
         {
             bool previousBuilding=building;building=true;
             var selector=Get<ComboBox>("Displays");int old=Math.Max(0,selector.SelectedIndex);
             string oldDevice=old<displaySizes.Count?displaySizes[old].Item1:"";
-            displaySizes.Clear();displaySides.Clear();displayAreas.Clear();selector.Items.Clear();
+            displaySizes.Clear();displayOrdinals.Clear();displaySides.Clear();displayAreas.Clear();selector.Items.Clear();
             islandCenterOffset=0;islandTopOffset=0;
             foreach(var s in monitors){
                 uint dx=96,dy=96;
@@ -135,34 +184,55 @@ namespace DesktopStudio
                     islandCenterOffset=(s.Bounds.Left-work.Left+(s.Bounds.Width-work.Width)*.5)*96.0/dx;
                     islandTopOffset=(s.Bounds.Top-work.Top)*96.0/dy;
                 }
+                displayOrdinals.Add(displaySizes.Count);
                 displaySizes.Add(Tuple.Create(s.DeviceName,Math.Max(1,(int)Math.Round(work.Width*96.0/dx,MidpointRounding.AwayFromZero)),
                     Math.Max(1,(int)Math.Round(work.Height*96.0/dy,MidpointRounding.AwayFromZero)),dx/96.0));
             }
-            if(displaySizes.Count==0)displaySizes.Add(Tuple.Create("Display",1920,1080,1.0));
+            if(displaySizes.Count==0){displayOrdinals.Add(0);displaySizes.Add(Tuple.Create("Display",1920,1080,1.0));}
             int connected=displaySizes.Count;
+            var unplugged=new SortedSet<int>();
             foreach(var w in Format.Each(layout)){
+                if(IsAllDisplays(w))continue;
                 string device=Format.S(w,"monitorDevice");int ordinal=Format.N(w,"monitor",0);
                 // Same rule as the runtime's onDisplay: a device name no connected display uses any more
                 // (Windows renumbered its displays) falls back to the widget's display number.
                 if(device.Length>0&&displaySizes.Take(connected).Any(s=>String.Equals(s.Item1,device,StringComparison.OrdinalIgnoreCase)))continue;
-                while(ordinal>=displaySizes.Count)displaySizes.Add(Tuple.Create("Stored display "+(displaySizes.Count+1),1920,1080,1.0));
+                if(ordinal>=connected)unplugged.Add(ordinal);
             }
-            for(int i=0;i<displaySizes.Count;i++)selector.Items.Add("Display "+(i+1)+(i==0?" · Primary":i>=connected?" · Unplugged":""));
-            int restore=displaySizes.FindIndex(s=>s.Item1==oldDevice);
+            foreach(int ordinal in unplugged){
+                displayOrdinals.Add(ordinal);
+                displaySizes.Add(Tuple.Create("Stored display "+(ordinal+1),1920,1080,1.0));
+            }
+            for(int i=0;i<displaySizes.Count;i++){
+                if(i<connected){
+                    string label="Display "+(i+1)+(i==0?" · Primary":"");
+                    if(i<monitors.Length){
+                        var b=monitors[i].Bounds;
+                        int pct=(int)Math.Round(displaySizes[i].Item4*100);
+                        label+=" · "+b.Width+"×"+b.Height+" · "+pct+"%";
+                    }
+                    selector.Items.Add(label);
+                }else{
+                    selector.Items.Add("Display "+(displayOrdinals[i]+1)+" · Unplugged");
+                }
+            }
+            int restore=displaySizes.FindIndex(s=>String.Equals(s.Item1,oldDevice,StringComparison.OrdinalIgnoreCase));
             selector.SelectedIndex=restore>=0?restore:Math.Min(old,displaySizes.Count-1);
             building=previousBuilding;
         }
-        void DisplayChanged(object o,EventArgs e){window.Dispatcher.BeginInvoke((Action)delegate{
-            ContentResizeMetrics.Invalidate();inventoryRequested=false;
-            monitors=Forms.Screen.AllScreens.OrderByDescending(x=>x.Primary).ThenBy(x=>x.DeviceName).ToArray();RegisterDisplays();Refresh();
-        });}
+        void DisplayChanged(object o,EventArgs e){QueueDisplayRefresh(true);}
         void WorkAreaChanged(object sender,UserPreferenceChangedEventArgs e)
         {
             if(e.Category!=UserPreferenceCategory.Desktop)return;
             window.Dispatcher.BeginInvoke((Action)delegate{
+                var previousCount=monitors==null?0:monitors.Length;
+                LoadMonitors();
+                if(monitors.Length!=previousCount){RefreshDisplays(true);return;}
                 foreach(var screen in monitors){
                     PreviewDisplayAreas saved;
-                    if(displayAreas.TryGetValue(screen.DeviceName,out saved) && saved.WorkPixels!=screen.WorkingArea){
+                    if(!displayAreas.TryGetValue(screen.DeviceName,out saved) || saved.WorkPixels!=screen.WorkingArea){
+                        RegisterDisplays();
+                        if(!test)EditorPlacement.KeepOnScreen(window);
                         Refresh();
                         return;
                     }
@@ -170,13 +240,41 @@ namespace DesktopStudio
             });
         }
         int MonitorIndex {get{return Math.Max(0,Get<ComboBox>("Displays").SelectedIndex);}}
+        static bool IsAllDisplays(Json widget){return String.Equals(Format.S(widget,"monitor"),"all",StringComparison.OrdinalIgnoreCase);}
         int DisplayOf(Json widget){
+            if(IsAllDisplays(widget))return MonitorIndex;
             string device=Format.S(widget,"monitorDevice");
+            int connected=monitors!=null&&monitors.Length>0?Math.Min(monitors.Length,displaySizes.Count):displaySizes.Count;
             // A connected device name wins; otherwise the display number (see RegisterDisplays).
-            if(device.Length>0){int i=displaySizes.FindIndex(s=>String.Equals(s.Item1,device,StringComparison.OrdinalIgnoreCase));if(i>=0)return i;}
-            return Math.Max(0,Format.N(widget,"monitor",0));
+            if(device.Length>0){int i=displaySizes.FindIndex(0,connected,s=>String.Equals(s.Item1,device,StringComparison.OrdinalIgnoreCase));if(i>=0)return i;}
+            int ordinal=Math.Max(0,Format.N(widget,"monitor",0));
+            if(ordinal<connected)return ordinal;
+            int mapped=displayOrdinals.IndexOf(ordinal);
+            return mapped>=0?mapped:ordinal;
         }
-        void SetDisplay(Json widget,int i){widget["monitor"]=i;string name=displaySizes[i].Item1;if(name.StartsWith(@"\\.\",StringComparison.Ordinal))widget["monitorDevice"]=name;else widget.Remove("monitorDevice");}
+        int DisplayChoiceOf(Json widget){return IsAllDisplays(widget)?displaySizes.Count:DisplayOf(widget);}
+        void SetDisplay(Json widget,int i)
+        {
+            int ordinal=i>=0&&i<displayOrdinals.Count?displayOrdinals[i]:i;
+            widget["monitor"]=ordinal;
+            string name=i>=0&&i<displaySizes.Count?displaySizes[i].Item1:"";
+            if(name.StartsWith(@"\\.\",StringComparison.Ordinal))widget["monitorDevice"]=name;
+            else widget.Remove("monitorDevice");
+        }
+        void SetDisplayAll(Json widget)
+        {
+            widget["monitor"]="all";
+            widget.Remove("monitorDevice");
+        }
+        void SelectPreviewDisplay(int index)
+        {
+            var displays=Get<ComboBox>("Displays");
+            if(displays==null || index<0 || index>=displays.Items.Count || displays.SelectedIndex==index)return;
+            bool was=building;building=true;
+            try{displays.SelectedIndex=index;}finally{building=was;}
+            RefreshPreviewTaskCount();
+            if(live!=null && !live.Ended)live.RequestSwitchMonitor(index);
+        }
         // While live edit is open its full-size canvas is the preview (LiveEditor.cs).
         T Get<T>(string name) where T:FrameworkElement{if(live!=null && name=="PreviewCanvas")return (T)(FrameworkElement)live.Canvas;return (T)window.FindName(name);}
         Json Choice {get{return selectedIds.Count==1?Format.Each(layout).FirstOrDefault(w=>selectedIds.Contains(Format.S(w,"id"))):null;}}

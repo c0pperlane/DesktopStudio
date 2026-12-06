@@ -13,6 +13,8 @@ UINT callbackMessage();
 // Reserve `thickness` physical pixels on `edge` (ABE_*) of `monitor`. Returns the rect the
 // shell granted (it may be shifted by other appbars, e.g. the taskbar or Desktop Studio's bar).
 bool reserve(HWND hwnd, UINT edge, const RECT& monitor, int thickness, RECT* granted);
+bool queryPos(UINT edge, const RECT& monitor, int thickness, RECT* queried);
+bool rectIntersectsMonitor(const RECT& rect, const RECT& monitor);
 void remove(HWND hwnd);
 bool isRegistered(HWND hwnd);
 void removeAll();

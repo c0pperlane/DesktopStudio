@@ -37,7 +37,50 @@ UINT callbackMessage() {
 	return msg;
 }
 
+bool rectIntersectsMonitor(const RECT& rect, const RECT& monitor) {
+	return rect.left < monitor.right && rect.right > monitor.left
+	    && rect.top < monitor.bottom && rect.bottom > monitor.top;
+}
+
+namespace {
+bool setEdgeRect(RECT& rc, UINT edge, const RECT& monitor, int thickness) {
+	rc = monitor;
+	switch (edge) {
+	case ABE_TOP: rc.bottom = monitor.top + thickness; return true;
+	case ABE_BOTTOM: rc.top = monitor.bottom - thickness; return true;
+	case ABE_LEFT: rc.right = monitor.left + thickness; return true;
+	case ABE_RIGHT: rc.left = monitor.right - thickness; return true;
+	default: return false;
+	}
+}
+} // namespace
+
+bool queryPos(UINT edge, const RECT& monitor, int thickness, RECT* queried) {
+	if (monitor.right <= monitor.left || monitor.bottom <= monitor.top || thickness <= 0) return false;
+	APPBARDATA abd {};
+	abd.cbSize = sizeof(abd);
+	abd.uEdge = edge;
+	if (!setEdgeRect(abd.rc, edge, monitor, thickness)) return false;
+
+	SHAppBarMessage(ABM_QUERYPOS, &abd);
+	if (!rectIntersectsMonitor(abd.rc, monitor)) {
+		setEdgeRect(abd.rc, edge, monitor, thickness);
+	} else {
+		switch (edge) {
+		case ABE_TOP: abd.rc.bottom = abd.rc.top + thickness; break;
+		case ABE_BOTTOM: abd.rc.top = abd.rc.bottom - thickness; break;
+		case ABE_LEFT: abd.rc.right = abd.rc.left + thickness; break;
+		case ABE_RIGHT: abd.rc.left = abd.rc.right - thickness; break;
+		default: break;
+		}
+	}
+	if (queried) *queried = abd.rc;
+	return true;
+}
+
 bool reserve(HWND hwnd, UINT edge, const RECT& monitor, int thickness, RECT* granted) {
+	if (monitor.right <= monitor.left || monitor.bottom <= monitor.top || thickness <= 0) return false;
+
 	APPBARDATA abd {};
 	abd.cbSize = sizeof(abd);
 	abd.hWnd = hwnd;
@@ -52,25 +95,13 @@ bool reserve(HWND hwnd, UINT edge, const RECT& monitor, int thickness, RECT* gra
 	}
 
 	abd.uEdge = edge;
-	abd.rc = monitor;
-	switch (edge) {
-	case ABE_TOP: abd.rc.bottom = monitor.top + thickness; break;
-	case ABE_BOTTOM: abd.rc.top = monitor.bottom - thickness; break;
-	case ABE_LEFT: abd.rc.right = monitor.left + thickness; break;
-	case ABE_RIGHT: abd.rc.left = monitor.right - thickness; break;
-	default: return false;
-	}
+	if (!queryPos(edge, monitor, thickness, &abd.rc)) return false;
 
-	SHAppBarMessage(ABM_QUERYPOS, &abd);
-	// QUERYPOS moves the proposed edge; restore the requested thickness from that edge.
-	switch (edge) {
-	case ABE_TOP: abd.rc.bottom = abd.rc.top + thickness; break;
-	case ABE_BOTTOM: abd.rc.top = abd.rc.bottom - thickness; break;
-	case ABE_LEFT: abd.rc.right = abd.rc.left + thickness; break;
-	case ABE_RIGHT: abd.rc.left = abd.rc.right - thickness; break;
-	default: break;
-	}
 	SHAppBarMessage(ABM_SETPOS, &abd);
+	if (!rectIntersectsMonitor(abd.rc, monitor)) {
+		remove(hwnd);
+		return false;
+	}
 	if (granted) *granted = abd.rc;
 	return true;
 }

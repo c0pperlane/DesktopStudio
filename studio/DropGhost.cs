@@ -29,6 +29,8 @@ namespace DesktopStudio
         readonly TextBlock label=new TextBlock{FontSize=12,Foreground=Brushes.White,VerticalAlignment=VerticalAlignment.Center};
         FrameworkElement art;
         IntPtr hwnd;
+        int lastLeft,lastTop,lastWidth,lastHeight;
+        bool hasPlacement,applyingPlace;
 
         internal DropGhost()
         {
@@ -40,6 +42,8 @@ namespace DesktopStudio
             tag.Background=new SolidColorBrush(Color.FromArgb(0xE6,0x1F,0x1F,0x1F));
             surface.Children.Add(outline);surface.Children.Add(tag);
             view.Child=surface;Content=view;
+            DpiChanged+=delegate{ApplyLastPlacement(IsVisible);};
+            IsVisibleChanged+=delegate{if(IsVisible)ApplyLastPlacement(true);};
             SourceInitialized+=delegate{
                 hwnd=new WindowInteropHelper(this).Handle;
                 long ex=GetWindowLongPtr(hwnd,GWL_EXSTYLE).ToInt64();
@@ -50,12 +54,18 @@ namespace DesktopStudio
         }
         IntPtr Hook(IntPtr window,int msg,IntPtr w,IntPtr l,ref bool handled)
         {
-            // Placement is set in physical pixels for the display under the pointer; the Viewbox
-            // fills whatever size that is, so WPF must not resize the window on a DPI change.
-            if(msg==WM_DPICHANGED){handled=true;return IntPtr.Zero;}
             if(msg==WM_MOUSEACTIVATE){handled=true;return new IntPtr(MA_NOACTIVATE);}
             if(msg==WM_NCHITTEST){handled=true;return new IntPtr(HTTRANSPARENT);}
             return IntPtr.Zero;
+        }
+        void ApplyLastPlacement(bool show)
+        {
+            if(!hasPlacement || hwnd==IntPtr.Zero || applyingPlace)return;
+            applyingPlace=true;
+            try{
+                uint flags=SWP_NOACTIVATE|SWP_NOOWNERZORDER|(show?SWP_SHOWWINDOW:0);
+                SetWindowPos(hwnd,HWND_TOPMOST,lastLeft,lastTop,lastWidth,lastHeight,flags);
+            }finally{applyingPlace=false;}
         }
 
         // Replaces the drawing. width and height are the widget's logical size in DIP.
@@ -91,11 +101,16 @@ namespace DesktopStudio
         // Places the widget's top-left corner at a physical pixel, sized for a display scale.
         internal void Place(int left,int top,double scale)
         {
-            if(hwnd==IntPtr.Zero)return;
+            if(hwnd==IntPtr.Zero)hwnd=new WindowInteropHelper(this).EnsureHandle();
             int width=Math.Max(1,(int)Math.Round(FrameWidth*scale));
             int height=Math.Max(1,(int)Math.Round((ArtHeight+LabelHeight)*scale));
             int y=LabelAbove?top-(int)Math.Round(LabelHeight*scale):top;
-            SetWindowPos(hwnd,HWND_TOPMOST,left,y,width,height,SWP_NOACTIVATE|SWP_SHOWWINDOW|SWP_NOOWNERZORDER);
+            lastLeft=left;lastTop=y;lastWidth=width;lastHeight=height;hasPlacement=true;
+            double s=scale>0?scale:1,px,py;
+            EditorPlacement.PrimaryScale(out px,out py);
+            Left=left/px;Top=y/py;
+            Width=width/s;Height=height/s;
+            ApplyLastPlacement(IsVisible);
         }
     }
 }

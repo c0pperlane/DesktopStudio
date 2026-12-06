@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Windows;
 using System.Windows.Automation;
 using System.Windows.Controls;
@@ -16,7 +17,31 @@ namespace DesktopStudio
             Section("Dynamic island");
             IslandSwitch("Enable dynamic island","enabled");
             if(!IslandPreferences.Enabled(layout))return;
-            Explain("Feedback expands from the top edge of your primary display.");
+            var labels=new List<string>{"Primary display","All displays"};
+            var values=new List<string>{"primary","all"};
+            if(monitors!=null){
+                for(int i=0;i<monitors.Length;i++){
+                    var m=monitors[i];
+                    if(String.IsNullOrEmpty(m.DeviceName))continue;
+                    labels.Add("Display "+(i+1)+(m.Primary?" · Primary":"")+" · "+m.Bounds.Width+"×"+m.Bounds.Height);
+                    values.Add(m.DeviceName);
+                }
+            }
+            string current=IslandPreferences.Monitor(layout);
+            int chosen=current=="primary"?0:current=="all"?1:values.FindIndex(2,v=>String.Equals(v,current,StringComparison.OrdinalIgnoreCase));
+            if(chosen<0){
+                int idx;
+                if(Int32.TryParse(current,System.Globalization.NumberStyles.Integer,System.Globalization.CultureInfo.InvariantCulture,out idx) &&
+                   monitors!=null && idx>=0 && idx<monitors.Length){
+                    chosen=2+idx;
+                }else{
+                    labels.Add("Saved display ("+current+")");
+                    values.Add(current);
+                    chosen=values.Count-1;
+                }
+            }
+            Select("Display",labels.ToArray(),chosen,i=>Change(()=>IslandPreferences.SetMonitor(layout,values[i]),"Updated dynamic island display."));
+            Explain("Feedback expands from the top edge of the chosen display.");
             IslandSwitch("Volume and mute","volume");
             IslandSwitch("Brightness","brightness");
             if(IslandPreferences.Flag(layout,"volume") || IslandPreferences.Flag(layout,"brightness")){
@@ -70,9 +95,21 @@ namespace DesktopStudio
             return new Rect(at.Left,top,at.Width,Math.Min(at.Height,height-top));
         }
 
+        bool IslandOnMonitor(int index)
+        {
+            if(!IslandPreferences.Enabled(layout) || index<0)return false;
+            string target=IslandPreferences.Monitor(layout);
+            if(target=="primary")return index==0;
+            int connected=monitors!=null&&monitors.Length>0?Math.Min(monitors.Length,displaySizes.Count):displaySizes.Count;
+            if(target=="all")return index<connected;
+            if(index<connected && String.Equals(displaySizes[index].Item1,target,StringComparison.OrdinalIgnoreCase))return true;
+            int idx;
+            return Int32.TryParse(target,System.Globalization.NumberStyles.Integer,System.Globalization.CultureInfo.InvariantCulture,out idx) && idx==index;
+        }
+
         void DrawIdleIsland(Canvas canvas,double width,double zoom)
         {
-            if(MonitorIndex!=0 || !IslandPreferences.Enabled(layout))return;
+            if(!IslandOnMonitor(MonitorIndex))return;
             var at=new Rect((width-IslandFace.IdleWidth*zoom)/2,0,IslandFace.IdleWidth*zoom,IslandFace.IdleHeight*zoom);
             var face=new IslandFace(layout){Width=IslandFace.IdleWidth,Height=IslandFace.IdleHeight,
                 RenderTransform=new ScaleTransform(zoom,zoom)};

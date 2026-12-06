@@ -210,6 +210,9 @@ namespace DesktopStudio
                 TestStylingPreviews();
                 TestGpuModeSettings();
                 TestDesktopSwitchAnimationSettings();
+                TestMultiMonitorIsland();
+                TestAllDisplaysWidgetAssignment();
+                TestQmlMultiMonitorTemplate();
 
                 // 150% Windows text: the side panels widen and still leave the preview its room at 1190.
                 var scaled=PlanColumns(1158,778,true,false,false,16/9.0,1.5);
@@ -466,6 +469,151 @@ namespace DesktopStudio
             Expect(works[1].Contains(right) && right.Width==1200,"a window on the second display stays there, moved inside");
             var huge=EditorPlacement.Fit(new Rect(10,10,4000,3000),works,new Size(960,540));
             Expect(huge.Width<=1920 && huge.Height<=1040,"a saved size larger than the display shrinks");
+
+            // Negative-coordinate & mixed-DPI physical-pixel placement.
+            var mixed=new List<Rect>{new Rect(0,0,3840,2080),new Rect(-1920,-120,1920,1040)};
+            var negIn=EditorPlacement.Fit(new Rect(-1800,-80,1200,800),mixed,new Size(960,540));
+            Expect(mixed[1].Contains(negIn) && negIn.Left==-1800 && negIn.Top==-80 && negIn.Width==1200,
+                "negative-coordinate monitor preserves window position");
+            var negClamp=EditorPlacement.Fit(new Rect(-2600,-400,1200,800),mixed,new Size(960,540));
+            Expect(mixed[1].Contains(negClamp) && negClamp.Left==-1920 && negClamp.Top==-120,
+                "partially off-screen negative-coordinate window clamps to target monitor work area");
+            var smallMin=EditorPlacement.TargetMinimumDip(new Rect(0,0,1024,600),1.25,1.25);
+            Expect(Math.Abs(smallMin.Width-819.2)<0.01 && Math.Abs(smallMin.Height-480)<0.01,
+                "minimum DIP size clamps against target monitor rather than primary");
+            var largeMin=EditorPlacement.TargetMinimumDip(new Rect(0,0,3840,2080),2.0,2.0);
+            Expect(largeMin.Width==960 && largeMin.Height==540,"4K 200% target monitor keeps 960x540 DIP minimum");
+
+            bool max,wide;Rect targetWork;double sx,sy;
+            var pxSaved=new Json{{"left",-1700},{"top",-60},{"width",1280},{"height",820},{"units","px"},{"maximized",false},{"wideInspector",true}};
+            var pxBounds=EditorPlacement.ResolveSavedBounds(pxSaved,mixed,2.0,2.0,out max,out wide,out targetWork,out sx,out sy);
+            Expect(pxBounds==new Rect(-1700,-60,1280,820) && targetWork==mixed[1] && wide && !max,
+                "physical-pixel placement round-trips across mixed-DPI negative coordinates without primary-DPI distortion");
+
+            var dipLegacy=new Json{{"left",100},{"top",80},{"width",1200},{"height",700},{"maximized",false},{"wideInspector",false}};
+            var legacyBounds=EditorPlacement.ResolveSavedBounds(dipLegacy,mixed,1.5,1.5,out max,out wide,out targetWork,out sx,out sy);
+            Expect(legacyBounds==new Rect(150,120,1800,1050) && targetWork==mixed[0],
+                "legacy DIP-based placement converts using primary scale for backward compatibility");
+
+            var liveWorks=EditorPlacement.WorkAreas();
+            Expect(liveWorks.Count>=1,"WorkAreas must report at least one physical work area");
+            var primaryScreen=System.Windows.Forms.Screen.PrimaryScreen;
+            if(primaryScreen!=null){
+                var pw=primaryScreen.WorkingArea;
+                Expect(liveWorks[0]==new Rect(pw.Left,pw.Top,pw.Width,pw.Height),"WorkAreas must report physical pixels");
+            }
+        }
+
+        void TestMultiMonitorIsland()
+        {
+            var probe=Format.Preset(Format.Presets[0]);
+            Expect(IslandPreferences.Monitor(probe)=="primary","default island monitor must be primary");
+            IslandPreferences.SetMonitor(probe,"primary");
+            Expect(!probe.ContainsKey("dynamicIsland"),"setting primary default must not materialize dynamicIsland");
+
+            IslandPreferences.SetMonitor(probe,"all");
+            var parsed=Format.Parse(Format.JsonText(probe));
+            Expect(IslandPreferences.Monitor(parsed)=="all","island monitor 'all' must survive round-trip");
+
+            IslandPreferences.SetMonitor(parsed,@"\\.\DISPLAY2");
+            parsed=Format.Parse(Format.JsonText(parsed));
+            Expect(IslandPreferences.Monitor(parsed)==@"\\.\DISPLAY2","island monitor device name must survive round-trip");
+
+            IslandPreferences.SetMonitor(parsed,"1");
+            parsed=Format.Parse(Format.JsonText(parsed));
+            Expect(IslandPreferences.Monitor(parsed)=="1","island monitor index string must survive round-trip");
+
+            IslandPreferences.SetMonitor(parsed,"primary");
+            Expect(!((Json)parsed["dynamicIsland"]).ContainsKey("monitor"),"setting primary must omit dynamicIsland.monitor");
+
+            foreach(var bad in new object[]{123,true,"","bad-monitor"}){
+                var invalid=Format.Parse(Format.JsonText(probe));
+                invalid["dynamicIsland"]=new Json{{"enabled",true},{"monitor",bad}};
+                bool refused=false;
+                try{Format.Parse(Format.JsonText(invalid));}catch(FormatException){refused=true;}
+                Expect(refused,"invalid dynamicIsland.monitor must be rejected: "+bad);
+            }
+
+            // Island inspector Display selector round-trip & Undo.
+            string oldAppearancePage=appearancePage;
+            try{
+                IslandPreferences.Set(layout,"enabled",true);
+                ShowAppearancePage("extras");
+                var combo=Tree(Side).OfType<ComboBox>().SingleOrDefault(c=>AutomationProperties.GetName(c)=="Display" && IsShownInTree(c));
+                Expect(combo!=null && combo.Items.Count>=2 && Equals(combo.Items[0],"Primary display") && Equals(combo.Items[1],"All displays"),
+                    "Island inspector must expose Display selector");
+                combo.SelectedIndex=1;
+                Expect(IslandPreferences.Monitor(layout)=="all","selecting All displays in Island inspector must persist 'all'");
+                Undo();
+                Expect(IslandPreferences.Monitor(layout)=="primary","Undo must restore Island display");
+            }finally{appearancePage=oldAppearancePage;}
+        }
+
+        void TestAllDisplaysWidgetAssignment()
+        {
+            var w=Format.Widget("clock","desktop","left",240,120);
+            var w2=Format.Widget("date","desktop","left",200,80);
+            Format.Widgets(layout).Add(w);Format.Widgets(layout).Add(w2);
+            string id=Format.S(w,"id"),id2=Format.S(w2,"id");
+            Choose(id);
+            var combo=Tree(Side).OfType<ComboBox>().SingleOrDefault(c=>AutomationProperties.GetName(c)=="Display");
+            Expect(combo!=null && combo.Items.Count>=2 && Equals(combo.Items[combo.Items.Count-1],"All displays"),
+                "Widget Display dropdown must include All displays");
+            combo.SelectedIndex=combo.Items.Count-1;
+            var current=Format.Each(layout).First(x=>Format.S(x,"id")==id);
+            Expect(Format.S(current,"monitor")=="all" && !current.ContainsKey("monitorDevice") && DisplayChoiceOf(current)==displaySizes.Count,
+                "Selecting All displays on a widget must assign monitor='all' and clear monitorDevice");
+            Undo();
+            current=Format.Each(layout).First(x=>Format.S(x,"id")==id);
+            Expect(Format.N(current,"monitor",-1)==0,"Undo must restore single-display widget assignment");
+
+            // Merged inspector All displays assignment.
+            SetSelectedIds(new[]{id,id2});
+            var mergedCombo=Tree(Side).OfType<ComboBox>().SingleOrDefault(c=>AutomationProperties.GetName(c)=="Display");
+            Expect(mergedCombo!=null && Equals(mergedCombo.Items[mergedCombo.Items.Count-1],"All displays"),
+                "Merged inspector Display dropdown must include All displays");
+            mergedCombo.SelectedIndex=mergedCombo.Items.Count-1;
+            foreach(string wid in new[]{id,id2}){
+                var item=Format.Each(layout).First(x=>Format.S(x,"id")==wid);
+                Expect(Format.S(item,"monitor")=="all" && !item.ContainsKey("monitorDevice"),
+                    "Merged All displays assignment must apply to all selected widgets");
+            }
+            Undo();
+
+            // Moving a selected widget to another display switches preview MonitorIndex and preserves selection.
+            var remote=Format.Widget("cpu","desktop","left",200,90);
+            remote["monitor"]=Math.Max(1,displaySizes.Count);
+            Format.Widgets(layout).Add(remote);
+            Refresh();
+            Choose(id);
+            var dispCombo=Tree(Side).OfType<ComboBox>().Single(c=>AutomationProperties.GetName(c)=="Display");
+            if(dispCombo.Items.Count>=3){
+                dispCombo.SelectedIndex=1;
+                Expect(MonitorIndex==1 && selectedIds.Contains(id) && Choice!=null,
+                    "Moving a widget to another display must switch preview MonitorIndex and preserve selection");
+            }
+            Get<ComboBox>("Displays").SelectedIndex=0;
+            Choose("");
+        }
+
+        void TestQmlMultiMonitorTemplate()
+        {
+            foreach(string qml in new[]{QmlShells.TemplateQml,QmlShells.WorkspaceBarTemplateQml,QmlShells.DesktopCardTemplateQml,QmlShells.TemplateCode("desktop-card")}){
+                Expect(qml.Contains("Variants") && qml.Contains("Quickshell.screens") && qml.Contains("screen: modelData"),
+                    "QML starter templates must use Variants with Quickshell.screens");
+            }
+            string keepRoot=QmlShells.RootOverride;
+            string tempRoot=Path.Combine(Path.GetTempPath(),"ds-qml-card-"+Guid.NewGuid().ToString("N"));
+            try{
+                QmlShells.RootOverride=tempRoot;
+                mode="qml";selected="";Refresh();
+                var overview=Get<StackPanel>("QmlOverviewHost");
+                Expect(Tree(overview).OfType<TextBlock>().Any(t=>t.Text=="Connected Displays"),
+                    "QML Dotfiles workspace must display Connected Displays card");
+            }finally{
+                QmlShells.RootOverride=keepRoot;
+                try{if(Directory.Exists(tempRoot))Directory.Delete(tempRoot,true);}catch(Exception){}
+            }
         }
     }
 

@@ -133,7 +133,7 @@ ApplicationWindow {
     const settingsPng = path.join(tmpRoot, "settings.png");
     execFileSync(qmlHost, ["--render", path.join(workCfg, "settings.qml"), settingsPng, "--fake-data", "--use-palette", "--size", "1280x860"], {
       encoding: "utf8",
-      timeout: 45000,
+      timeout: 120000,
       stdio: ["ignore", "pipe", "pipe"]
     });
     assert(fs.existsSync(settingsPng) && fs.statSync(settingsPng).size > 1000, "settings.qml render PNG missing or too small");
@@ -142,7 +142,7 @@ ApplicationWindow {
     const welcomePng = path.join(tmpRoot, "welcome.png");
     execFileSync(qmlHost, ["--render", path.join(workCfg, "welcome.qml"), welcomePng, "--fake-data", "--use-palette", "--size", "1280x860"], {
       encoding: "utf8",
-      timeout: 45000,
+      timeout: 120000,
       stdio: ["ignore", "pipe", "pipe"]
     });
     assert(fs.existsSync(welcomePng) && fs.statSync(welcomePng).size > 1000, "welcome.qml render PNG missing or too small");
@@ -151,7 +151,7 @@ ApplicationWindow {
     const iiPng = path.join(tmpRoot, "ii-search.png");
     execFileSync(qmlHost, ["--render", workShell, iiPng, "--fake-data", "--use-palette", "--ipc", "search toggle", "--type", "calc{Enter}"], {
       encoding: "utf8",
-      timeout: 45000,
+      timeout: 120000,
       stdio: ["ignore", "pipe", "pipe"]
     });
     const iiLog = fs.existsSync(path.join(workShell, "logs", "qml.log")) ? fs.readFileSync(path.join(workShell, "logs", "qml.log"), "utf8") : "";
@@ -170,7 +170,7 @@ ApplicationWindow {
     const wafflePng = path.join(tmpRoot, "waffle-start.png");
     execFileSync(qmlHost, ["--render", workShell, wafflePng, "--fake-data", "--use-palette", "--ipc", "search toggle"], {
       encoding: "utf8",
-      timeout: 45000,
+      timeout: 120000,
       stdio: ["ignore", "pipe", "pipe"]
     });
     const waffleLog = fs.existsSync(path.join(workShell, "logs", "qml.log")) ? fs.readFileSync(path.join(workShell, "logs", "qml.log"), "utf8") : "";

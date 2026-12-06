@@ -26,6 +26,8 @@
 #include <qjsonobject.h>
 #include <qstring.h>
 
+#include <windows.h>
+
 namespace qmlhost::gamemode {
 
 // ---- pure classification ----------------------------------------------------------------------
@@ -110,6 +112,8 @@ inline bool lowersBar(unsigned long long barMonitor, unsigned long long fullscre
 
 // HMONITOR in game mode (0: none).
 unsigned long long fullscreenMonitor();
+// Per-monitor fullscreen check (supports spanned and non-foreground fullscreen windows).
+bool isMonitorFullscreen(HMONITOR mon);
 bool shortcutsPaused();
 
 // Run mode: installs the watcher. `shellDir` holds shell.json (re-read every 3 s).

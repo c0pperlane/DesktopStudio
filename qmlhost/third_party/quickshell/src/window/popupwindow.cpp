@@ -2,7 +2,9 @@
 
 #include <qnamespace.h>
 #include <qobject.h>
+#include <qpointer.h>
 #include <qqmlinfo.h>
+#include <qscreen.h>
 #include <qtmetamacros.h>
 #include <qtypes.h>
 #include <qwindow.h>
@@ -52,11 +54,27 @@ void ProxyPopupWindow::completeWindow() {
 
 	auto* bw = this->mAnchor.backingWindow();
 
-	if (bw && PopupPositioner::instance()->shouldRepositionOnMove()) {
-		QObject::connect(bw, &QWindow::xChanged, this, &ProxyPopupWindow::reposition);
-		QObject::connect(bw, &QWindow::yChanged, this, &ProxyPopupWindow::reposition);
-		QObject::connect(bw, &QWindow::widthChanged, this, &ProxyPopupWindow::reposition);
-		QObject::connect(bw, &QWindow::heightChanged, this, &ProxyPopupWindow::reposition);
+	if (bw) {
+		if (bw->screen()) this->window->setScreen(bw->screen());
+
+		QObject::connect(
+		    bw,
+		    &QWindow::screenChanged,
+		    this->window,
+		    [self = QPointer<ProxyPopupWindow>(this)](QScreen* s) {
+			    if (!self || !self->window) return;
+			    if (s) self->window->setScreen(s);
+			    self->mAnchor.markDirty();
+			    self->reposition();
+		    }
+		);
+
+		if (PopupPositioner::instance()->shouldRepositionOnMove()) {
+			QObject::connect(bw, &QWindow::xChanged, this, &ProxyPopupWindow::reposition);
+			QObject::connect(bw, &QWindow::yChanged, this, &ProxyPopupWindow::reposition);
+			QObject::connect(bw, &QWindow::widthChanged, this, &ProxyPopupWindow::reposition);
+			QObject::connect(bw, &QWindow::heightChanged, this, &ProxyPopupWindow::reposition);
+		}
 	}
 
 	this->window->setTransientParent(bw);

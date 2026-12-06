@@ -9,6 +9,7 @@
 // same functions and the layout engine with fake windows (selftest_wm.cpp, "tiling stability").
 
 #include <algorithm>
+#include <cmath>
 #include <cstdlib>
 
 #include <qlist.h>
@@ -88,6 +89,169 @@ inline bool followMonitor(bool workspaceChanged, bool userMove, bool oldMonitorG
 inline WsKey returnKey(const WsKey& kept, const WsKey& now, bool userMove, bool keptMonitorGone) {
 	if (kept.workspace != now.workspace || kept.monitor == now.monitor) return now;
 	return followMonitor(false, userMove, keptMonitorGone) ? now : kept;
+}
+
+// Monitor moves when unplugged or switching desktops always follow immediately (bypassing
+// busy / grace); only user-held Win moves wait for animations/grace to settle.
+inline bool shouldFollowMonitorChange(bool wsChanged, bool monitorGone, bool busy, bool grace, bool userMove) {
+	if (wsChanged || monitorGone) return true;
+	if (busy || grace) return false;
+	return followMonitor(false, userMove, false);
+}
+
+// Clamps a floating window's visible rect into `work` (used on monitor unplug and movewindow mon:).
+inline QRect clampFloatRect(const QRect& r, const QRect& work) {
+	if (!work.isValid()) return r;
+	if (!r.isValid() || r.isEmpty()) {
+		QSize sz(std::min(640, work.width()), std::min(480, work.height()));
+		QRect centered(QPoint(0, 0), sz);
+		centered.moveCenter(work.center());
+		return centered;
+	}
+	int w = std::min(r.width(), work.width());
+	int h = std::min(r.height(), work.height());
+	int x = std::clamp(r.x(), work.x(), work.x() + std::max(0, work.width() - w));
+	int y = std::clamp(r.y(), work.y(), work.y() + std::max(0, work.height() - h));
+	return QRect(x, y, w, h);
+}
+
+inline int scaleBorderPx(int px, double srcScale, double dstScale) {
+	double ratio = (srcScale > 0.0 && dstScale > 0.0) ? (dstScale / srcScale) : 1.0;
+	return std::clamp(static_cast<int>(std::lround(px * ratio)), 0, 80);
+}
+
+// ---- multi-monitor targeting, directional move, and fullscreen focus filtering -----------------
+struct MonitorArea {
+	int id = 0;
+	QString name;
+	QString description;
+	QRect monitor;
+	QRect work;
+	double scale = 1.0;
+};
+
+inline QString adjacentMonitor(const QString& currentName, Dir d, const QList<MonitorArea>& monitors, int* idOut = nullptr) {
+	QList<Placement> mons;
+	WinId self = 0;
+	for (qsizetype i = 0; i < monitors.size(); i++) {
+		mons.append(Placement {static_cast<WinId>(i + 1), monitors[i].monitor});
+		if (monitors[i].name == currentName) self = static_cast<WinId>(i + 1);
+	}
+	WinId target = self ? neighbour(self, d, mons) : 0;
+	if (!target) return {};
+	const auto& g = monitors[static_cast<qsizetype>(target - 1)];
+	if (g.name == currentName) return {};
+	if (idOut) *idOut = g.id;
+	return g.name;
+}
+
+inline QString resolveMonitorTarget(const QString& targetIn, const QString& currentName, const QList<MonitorArea>& monitors,
+                                    int* idOut = nullptr) {
+	if (monitors.isEmpty()) return {};
+	QString t = targetIn.trimmed();
+	if (t.isEmpty()) return {};
+	auto pick = [&](const MonitorArea& m) {
+		if (idOut) *idOut = m.id;
+		return m.name;
+	};
+	if (t.compare("current", Qt::CaseInsensitive) == 0) {
+		for (const auto& m: monitors)
+			if (m.name == currentName) return pick(m);
+		return pick(monitors.first());
+	}
+	Dir d {};
+	if (parseDir(t, &d)) return adjacentMonitor(currentName, d, monitors, idOut);
+	if (t.startsWith('+') || t.startsWith('-')) {
+		bool ok = false;
+		int delta = t.toInt(&ok);
+		if (ok) {
+			qsizetype curIdx = 0;
+			for (qsizetype i = 0; i < monitors.size(); i++) {
+				if (monitors[i].name == currentName) {
+					curIdx = i;
+					break;
+				}
+			}
+			qsizetype n = monitors.size();
+			qsizetype idx = ((curIdx + delta) % n + n) % n;
+			return pick(monitors[idx]);
+		}
+	}
+	for (const auto& m: monitors) {
+		if (m.name.compare(t, Qt::CaseInsensitive) == 0
+		    || (!m.description.isEmpty() && m.description.compare(t, Qt::CaseInsensitive) == 0))
+		{
+			return pick(m);
+		}
+	}
+	bool ok = false;
+	int num = t.toInt(&ok);
+	if (ok) {
+		for (const auto& m: monitors)
+			if (m.id == num) return pick(m);
+		if (num >= 0 && num < monitors.size()) return pick(monitors[num]);
+	}
+	return {};
+}
+
+inline bool moveTiledDir(TilingEngine& engine, WinId w, Dir d, bool swapOnly, const QList<MonitorArea>& monitors,
+                         WsKey* oldKeyOut = nullptr, WsKey* newKeyOut = nullptr) {
+	const auto* st = engine.window(w);
+	if (!st || st->floating) return false;
+	auto key = st->key;
+	auto findMonitor = [&](const QString& name) -> MonitorArea {
+		for (const auto& m: monitors)
+			if (m.name == name) return m;
+		return monitors.isEmpty() ? MonitorArea {} : monitors.first();
+	};
+	auto gSelf = findMonitor(key.monitor);
+	auto samePl = engine.arrange(key, gSelf.work, gSelf.monitor, gSelf.scale);
+	QList<Placement> sameTiled;
+	for (const auto& p: samePl)
+		if (p.tiled) sameTiled.append(p);
+	if (WinId n = neighbour(w, d, sameTiled)) {
+		engine.swap(w, n);
+		if (oldKeyOut) *oldKeyOut = key;
+		if (newKeyOut) *newKeyOut = key;
+		return true;
+	}
+	if (swapOnly) {
+		QList<Placement> allTiled;
+		for (const auto& g: monitors) {
+			auto pl = engine.arrange(WsKey {key.workspace, g.name}, g.work, g.monitor, g.scale);
+			for (const auto& p: pl)
+				if (p.tiled) allTiled.append(p);
+		}
+		if (WinId n = neighbour(w, d, allTiled)) {
+			const auto* sn = engine.window(n);
+			auto other = sn ? sn->key : key;
+			engine.swap(w, n);
+			if (oldKeyOut) *oldKeyOut = key;
+			if (newKeyOut) *newKeyOut = other;
+			return true;
+		}
+		return false;
+	}
+	QString targetMon = adjacentMonitor(key.monitor, d, monitors);
+	if (targetMon.isEmpty() || targetMon == key.monitor) return false;
+	WsKey targetKey {key.workspace, targetMon};
+	engine.moveWindow(w, targetKey, 0);
+	if (oldKeyOut) *oldKeyOut = key;
+	if (newKeyOut) *newKeyOut = targetKey;
+	return true;
+}
+
+inline QList<Placement> visibleMonitorPlacements(const QList<Placement>& pl) {
+	int fsMode = -1;
+	for (const auto& p: pl) {
+		if (p.fullscreen >= 0) fsMode = (fsMode < 0) ? p.fullscreen : std::min(fsMode, p.fullscreen);
+	}
+	if (fsMode < 0) return pl;
+	QList<Placement> visible;
+	for (const auto& p: pl) {
+		if (p.fullscreen >= 0 || (fsMode == 1 && p.floating)) visible.append(p);
+	}
+	return visible;
 }
 
 // ---- parked slots -------------------------------------------------------------------------------

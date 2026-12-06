@@ -164,6 +164,7 @@ struct Intent {
 	qint64 at = 0;     // ms, same clock as `now`
 	QString source;    // "launcher", "exec", "tray", ...
 	bool silent = false;
+	QString monitor;   // target monitor alias ("DP-1"), empty = any/unset
 };
 
 // The window that just became the foreground window.
@@ -172,6 +173,7 @@ struct WindowFacts {
 	QString aumid; // window or process AppUserModelID
 	int workspace = 0; // > 0 a workspace, 0 unknown, -1 pinned (every workspace)
 	bool switcher = false; // Alt / Win held (Alt+Tab, Win+Tab, Win+<n> on the taskbar): the user's own switch
+	QString monitor; // current monitor alias ("DP-1"), empty = unknown
 };
 
 inline bool matches(const AppId& app, const WindowFacts& w) {
@@ -193,9 +195,10 @@ inline bool live(const Intent& intent, qint64 now) {
 inline Action decide(const Intent& intent, qint64 now, const WindowFacts& w, int currentWorkspace) {
 	if (!live(intent, now) || !matches(intent.app, w)) return Action::None;
 	if (w.switcher) return Action::Consume;
-	if (w.workspace == -1) return Action::Consume; // pinned: visible everywhere already
-	if (w.workspace == intent.workspace && currentWorkspace == intent.workspace) return Action::Consume;
-	if (w.workspace == 0 && currentWorkspace == intent.workspace) return Action::None; // not placed yet
+	const bool wrongMonitor = !intent.monitor.isEmpty() && !w.monitor.isEmpty() && w.monitor != intent.monitor;
+	if (w.workspace == -1) return wrongMonitor ? Action::Pull : Action::Consume; // pinned: visible everywhere already
+	if (w.workspace == 0 && currentWorkspace == intent.workspace) return wrongMonitor ? Action::Pull : Action::None;
+	if (w.workspace == intent.workspace && currentWorkspace == intent.workspace && !wrongMonitor) return Action::Consume;
 	return Action::Pull;
 }
 

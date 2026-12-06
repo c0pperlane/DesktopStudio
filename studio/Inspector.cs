@@ -302,8 +302,12 @@ namespace DesktopStudio
             WidgetAppearance(w);
             Section("Placement");
             Select("Surface",Format.SurfaceNames,Array.IndexOf(Format.Surfaces,Format.S(w,"surface")),i=>Change(()=>Format.MoveToSurface(w,Format.Surfaces[i]),"Moved to "+Format.SurfaceNames[i]+"."));
-            var monitorsList=Get<ComboBox>("Displays").Items.Cast<string>().ToArray();
-            Select("Display",monitorsList,DisplayOf(w),i=>Change(()=>SetDisplay(w,i),"Moved to display "+(i+1)+"."));
+            var monitorsList=Get<ComboBox>("Displays").Items.Cast<string>().Concat(new[]{"All displays"}).ToArray();
+            int allIndex=monitorsList.Length-1;
+            Select("Display",monitorsList,DisplayChoiceOf(w),i=>{
+                if(i==allIndex){Change(()=>SetDisplayAll(w),"Showing widget on all displays.");return;}
+                Change(()=>{SetDisplay(w,i);SelectPreviewDisplay(i);},"Moved to display "+(i+1)+".");
+            });
             if(Format.IsBar(Format.S(w,"surface"))) {
                 bool vertical=Format.Vertical(Format.Edge(layout,Format.S(w,"surface")));
                 string[] groups=vertical?new[]{"Top","Center","Bottom"}:new[]{"Left","Center","Right"};

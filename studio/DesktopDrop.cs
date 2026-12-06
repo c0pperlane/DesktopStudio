@@ -43,7 +43,8 @@ namespace DesktopStudio
 
         bool OutsideEditor(System.Drawing.Point screen)
         {
-            var hwnd=new WindowInteropHelper(window).Handle;DropRect r;
+            var host=live!=null && live.Window!=null?live.Window:window;
+            var hwnd=new WindowInteropHelper(host).Handle;DropRect r;
             if(hwnd==IntPtr.Zero || !GetWindowRect(hwnd,out r))return false;
             return screen.X<r.Left || screen.X>=r.Right || screen.Y<r.Top || screen.Y>=r.Bottom;
         }
@@ -142,15 +143,15 @@ namespace DesktopStudio
             int left=(int)Math.Round(cursor.X-o.Grip.X*w),top=(int)Math.Round(cursor.Y-o.Grip.Y*h);
             if(spot.Bar){
                 // Snap across the bar so the widget sits where the bar holds its items.
-                var b=screen.Bounds;
+                var b=screen.Work;
                 int gap=(int)Math.Round(BarSpacing.Gap(layout,spot.Surface,Format.EdgeStyle(layout,spot.Surface))*scale);
                 if(edge=="top")top=b.Top+gap;
                 else if(edge=="bottom")top=b.Bottom-gap-(int)Math.Round(h);
                 else if(edge=="left")left=b.Left+gap;
                 else left=b.Right-gap-(int)Math.Round(w);
             }
-            if(!o.Ghost.IsVisible)o.Ghost.Show();
             o.Ghost.Place(left,top,scale);
+            if(!o.Ghost.IsVisible)o.Ghost.Show();
         }
 
         // Adds a widget to a bar at the drop position (as a drop on the preview's bar does).
@@ -179,11 +180,17 @@ namespace DesktopStudio
         void PlaceOnDesktop(Json w,System.Drawing.Point screen,Point grip)
         {
             var target=Forms.Screen.FromPoint(screen);
-            int index=Math.Max(0,displaySizes.FindIndex(s=>String.Equals(s.Item1,target.DeviceName,StringComparison.OrdinalIgnoreCase)));
+            int index=displaySizes.FindIndex(s=>String.Equals(s.Item1,target.DeviceName,StringComparison.OrdinalIgnoreCase));
+            if(index<0){
+                LoadMonitors();
+                RegisterDisplays();
+                index=Math.Max(0,displaySizes.FindIndex(s=>String.Equals(s.Item1,target.DeviceName,StringComparison.OrdinalIgnoreCase)));
+            }
             if(Format.IsBar(Format.S(w,"surface")))Format.MoveToSurface(w,"desktop");else w["surface"]="desktop";
             SetDisplay(w,index);
             w.Remove("positionReference");
-            var at=DropTargets.DesktopDip(screen,target.WorkingArea,displaySizes[index].Item4,grip);
+            var work=MonitorWorkArea.BeforeStudio(target);
+            var at=DropTargets.DesktopDip(screen,work,displaySizes[index].Item4,grip);
             w["x"]=at.X;w["y"]=at.Y;
         }
         Point DesktopGrip(Json model,Point fraction)
@@ -207,7 +214,11 @@ namespace DesktopStudio
                 Change(delegate{Format.Widgets(layout).Add(w);InsertIntoBar(layout,w,spot);},"Added "+label+" to "+DropPlace(spot)+".");
                 return;
             }
-            if(Format.S(w,"surface")!="desktop"){AddAt(type,null);return;}
+            if(Format.S(w,"surface")!="desktop"){
+                var barSpot=new DropSpot{Surface=Format.S(w,"surface"),Screen=spot.Screen,Group=Format.S(w,"group","center")};
+                Change(delegate{SetDisplay(w,spot.Screen);Format.Widgets(layout).Add(w);},"Added "+label+" to "+DropPlace(barSpot)+".");
+                return;
+            }
             var grip=DesktopGrip(w,new Point(.5,.5));
             Change(delegate{Format.Widgets(layout).Add(w);PlaceOnDesktop(w,screen,grip);},
                    "Added "+label+" to "+DropPlace(spot)+".");

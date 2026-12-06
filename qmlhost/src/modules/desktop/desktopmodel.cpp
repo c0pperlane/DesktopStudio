@@ -1,6 +1,7 @@
 #include "desktopmodel.hpp"
 
 #include <algorithm>
+#include <cmath>
 
 #include <qcoreapplication.h>
 #include <qdir.h>
@@ -35,6 +36,12 @@ LRESULT CALLBACK desktopEventWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
 	if (gMsgTaskbarCreated && msg == gMsgTaskbarCreated) {
 		if (auto* model = reinterpret_cast<DesktopModel*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA))) {
 			model->handleTaskbarCreated();
+		}
+		return 0;
+	}
+	if (msg == WM_DISPLAYCHANGE || msg == WM_DPICHANGED) {
+		if (auto* model = reinterpret_cast<DesktopModel*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA))) {
+			model->handleDisplayChange();
 		}
 		return 0;
 	}
@@ -140,7 +147,7 @@ void DesktopModel::initFake() {
 	this->mStatus = "fake data";
 	for (int i = 1; i <= 5; i++) this->mWorkspaces.append(WorkspaceInfo {i, QString::number(i), QByteArray::number(i)});
 	this->mCurrent = 2;
-	this->mMonitors = {MonitorInfo {0, "DP-1", "Sample Display", QRect(0, 0, 1920, 1080), 1}};
+	this->mMonitors = {MonitorInfo {0, "DP-1", "Sample Display", QRect(0, 0, 1920, 1080), 1, QRect(0, 0, 1920, 1080), 60.0}};
 	auto add = [this](quintptr h, const QString& title, const QString& cls, int ws, QRect rect) {
 		WindowInfo w;
 		w.hwnd = h;
@@ -216,13 +223,25 @@ void DesktopModel::initLive() {
 		});
 	}
 	if (qobject_cast<QGuiApplication*>(QCoreApplication::instance())) {
-		auto refresh = [this] {
-			this->refreshMonitors();
-			this->scheduleWindows();
-		};
-		QObject::connect(qGuiApp, &QGuiApplication::screenAdded, this, refresh);
-		QObject::connect(qGuiApp, &QGuiApplication::screenRemoved, this, refresh);
+		for (auto* s: QGuiApplication::screens()) this->watchScreen(s);
+		QObject::connect(qGuiApp, &QGuiApplication::screenAdded, this, [this](QScreen* s) {
+			this->watchScreen(s);
+			this->onScreenChanged();
+		});
+		QObject::connect(qGuiApp, &QGuiApplication::screenRemoved, this, [this](QScreen*) { this->onScreenChanged(); });
+		QObject::connect(qGuiApp, &QGuiApplication::primaryScreenChanged, this, [this](QScreen*) { this->onScreenChanged(); });
 	}
+}
+
+void DesktopModel::watchScreen(QScreen* s) {
+	if (!s) return;
+	QObject::connect(s, &QScreen::geometryChanged, this, &DesktopModel::onScreenChanged, Qt::UniqueConnection);
+	QObject::connect(s, &QScreen::logicalDotsPerInchChanged, this, &DesktopModel::onScreenChanged, Qt::UniqueConnection);
+}
+
+void DesktopModel::onScreenChanged() {
+	this->refreshMonitors();
+	this->refreshWindows();
 }
 
 void DesktopModel::onTaskbarCreated() {
@@ -246,6 +265,37 @@ void DesktopModel::scheduleWindows(int ms) {
 
 void DesktopModel::refreshMonitors() {
 	if (this->mFake) return;
+	struct WinMonitorDesc {
+		QRect physicalRect;
+		QString deviceName;
+		qreal refreshRate = 60.0;
+	};
+	QList<WinMonitorDesc> winMonitors;
+	QHash<QString, WinMonitorDesc> byDev;
+	EnumDisplayMonitors(
+	    nullptr, nullptr,
+	    [](HMONITOR mon, HDC, LPRECT, LPARAM raw) -> BOOL {
+		    MONITORINFOEXW info {};
+		    info.cbSize = sizeof(info);
+		    if (GetMonitorInfoW(mon, &info)) {
+			    auto& r = info.rcMonitor;
+			    QString dev = QString::fromWCharArray(info.szDevice);
+			    qreal hz = 60.0;
+			    DEVMODEW dm {};
+			    dm.dmSize = sizeof(dm);
+			    if (EnumDisplaySettingsW(info.szDevice, ENUM_CURRENT_SETTINGS, &dm) && dm.dmDisplayFrequency > 1) {
+				    hz = static_cast<qreal>(dm.dmDisplayFrequency);
+			    }
+			    reinterpret_cast<QList<WinMonitorDesc>*>(raw)->append(
+			        {QRect(r.left, r.top, r.right - r.left, r.bottom - r.top), dev, hz}
+			    );
+		    }
+		    return TRUE;
+	    },
+	    reinterpret_cast<LPARAM>(&winMonitors)
+	);
+	for (const auto& wm: winMonitors) byDev.insert(wm.deviceName.toLower(), wm);
+
 	QList<MonitorInfo> list;
 	if (qobject_cast<QGuiApplication*>(QCoreApplication::instance())) {
 		auto screens = QGuiApplication::screens();
@@ -257,43 +307,108 @@ void DesktopModel::refreshMonitors() {
 			m.description = s->name();
 			m.geometry = qs::ds::screenGeometry(s);
 			m.scale = s->devicePixelRatio();
+			if (auto it = byDev.constFind(m.description.toLower()); it != byDev.constEnd()) {
+				m.physicalGeometry = it->physicalRect;
+				m.refreshRate = it->refreshRate > 1.0 ? it->refreshRate : (s->refreshRate() > 1.0 ? s->refreshRate() : 60.0);
+			} else {
+				m.physicalGeometry = QRect(
+				    static_cast<int>(std::lround(m.geometry.x() * m.scale)),
+				    static_cast<int>(std::lround(m.geometry.y() * m.scale)),
+				    static_cast<int>(std::lround(m.geometry.width() * m.scale)),
+				    static_cast<int>(std::lround(m.geometry.height() * m.scale))
+				);
+				m.refreshRate = s->refreshRate() > 1.0 ? s->refreshRate() : 60.0;
+			}
 			list.append(m);
 		}
 	}
 	if (list.isEmpty()) {
-		// No QGuiApplication (self-test): same left-to-right alias scheme as screens.cpp.
-		QList<QPair<QRect, QString>> found;
-		EnumDisplayMonitors(
-		    nullptr, nullptr,
-		    [](HMONITOR mon, HDC, LPRECT, LPARAM raw) -> BOOL {
-			    MONITORINFOEXW info {};
-			    info.cbSize = sizeof(info);
-			    if (GetMonitorInfoW(mon, &info)) {
-				    auto& r = info.rcMonitor;
-				    reinterpret_cast<QList<QPair<QRect, QString>>*>(raw)->append(
-				        {QRect(r.left, r.top, r.right - r.left, r.bottom - r.top), QString::fromWCharArray(info.szDevice)}
-				    );
-			    }
-			    return TRUE;
-		    },
-		    reinterpret_cast<LPARAM>(&found)
-		);
-		std::ranges::stable_sort(found, [](const auto& a, const auto& b) {
-			if (a.first.x() != b.first.x()) return a.first.x() < b.first.x();
-			return a.first.y() < b.first.y();
+		// No QGuiApplication (self-test): same session-stable alias scheme as screens.cpp.
+		std::ranges::stable_sort(winMonitors, [](const auto& a, const auto& b) {
+			if (a.physicalRect.x() != b.physicalRect.x()) return a.physicalRect.x() < b.physicalRect.x();
+			if (a.physicalRect.y() != b.physicalRect.y()) return a.physicalRect.y() < b.physicalRect.y();
+			return a.deviceName.compare(b.deviceName, Qt::CaseInsensitive) < 0;
 		});
-		for (const auto& [rect, dev]: found) {
+		QList<ScreenAliasRegistry::ScreenDesc> descs;
+		descs.reserve(winMonitors.size());
+		for (const auto& wm: winMonitors) descs.append({wm.deviceName, wm.physicalRect});
+		for (const auto& wm: winMonitors) {
 			MonitorInfo m;
 			m.id = static_cast<int>(list.size());
-			m.name = QString("DP-%1").arg(m.id + 1);
-			m.description = dev;
-			m.geometry = rect;
+			m.name = screenAliasForDevice(wm.deviceName, descs);
+			m.description = wm.deviceName;
+			m.geometry = wm.physicalRect;
+			m.physicalGeometry = wm.physicalRect;
+			m.refreshRate = wm.refreshRate;
 			list.append(m);
 		}
 	}
 	if (list != this->mMonitors) {
+		QString prevFocusedName;
+		for (const auto& m: this->mMonitors) {
+			if (m.id == this->mFocusedMonitor) {
+				prevFocusedName = m.name;
+				break;
+			}
+		}
 		this->mMonitors = list;
+		// Preserve focused monitor across id shifts, or clamp mFocusedMonitor if unplugged.
+		bool focusedFound = false;
+		bool focusedIdChanged = false;
+		bool focusedUnplugged = false;
+		QString focusedName;
+		if (!prevFocusedName.isEmpty()) {
+			for (const auto& m: this->mMonitors) {
+				if (m.name == prevFocusedName) {
+					focusedFound = true;
+					focusedName = m.name;
+					if (this->mFocusedMonitor != m.id) {
+						this->mFocusedMonitor = m.id;
+						focusedIdChanged = true;
+					}
+					break;
+				}
+			}
+		} else {
+			for (const auto& m: this->mMonitors) {
+				if (m.id == this->mFocusedMonitor) {
+					focusedFound = true;
+					focusedName = m.name;
+					break;
+				}
+			}
+		}
+		if (!focusedFound) {
+			int nextId = this->mMonitors.isEmpty() ? 0 : this->mMonitors.first().id;
+			focusedName = this->mMonitors.isEmpty() ? QString() : this->mMonitors.first().name;
+			if (nextId != this->mFocusedMonitor || !prevFocusedName.isEmpty()) {
+				this->mFocusedMonitor = nextId;
+				focusedUnplugged = true;
+			}
+		}
+		// Synchronously update window monitor assignments BEFORE emitting monitorsChanged()
+		// so Manager never sees stale info->monitor.
+		QList<quintptr> monChangedHwnds;
+		for (auto h: this->mOrder) {
+			auto it = this->mWindows.find(h);
+			if (it == this->mWindows.end()) continue;
+			QString newAlias;
+			int newId = this->monitorIdFor(h, &newAlias);
+			if (it->monitorId != newId || it->monitor != newAlias) {
+				it->monitorId = newId;
+				it->monitor = newAlias;
+				monChangedHwnds.append(h);
+			}
+		}
 		emit this->monitorsChanged();
+		for (auto h: monChangedHwnds) emit this->windowChanged(h);
+		if (focusedUnplugged) {
+			emit this->rawEvent("focusedmon", focusedName + ',' + this->workspaceName(this->mCurrent));
+			emit this->rawEvent("focusedmonv2", QString("%1,%2").arg(focusedName).arg(this->mCurrent));
+			emit this->focusedMonitorChanged();
+		} else if (focusedIdChanged) {
+			emit this->focusedMonitorChanged();
+		}
 	}
 }
 
@@ -311,7 +426,7 @@ int DesktopModel::monitorIdFor(quintptr hwnd, QString* alias) const {
 		}
 	}
 	if (alias) *alias = this->mMonitors.isEmpty() ? QString("DP-1") : this->mMonitors.first().name;
-	return 0;
+	return this->mMonitors.isEmpty() ? 0 : this->mMonitors.first().id;
 }
 
 void DesktopModel::refreshWorkspaces() {
@@ -483,6 +598,7 @@ void DesktopModel::refreshWindows() {
 		bool wsChanged = cur.workspace != nw.workspace;
 		bool minChanged = cur.minimized != nw.minimized;
 		bool fsChanged = cur.fullscreen != nw.fullscreen;
+		bool monChanged = cur.monitorId != nw.monitorId || cur.monitor != nw.monitor;
 		cur = nw;
 		auto addr = hwndAddress(h);
 		if (titleChanged) {
@@ -497,6 +613,7 @@ void DesktopModel::refreshWindows() {
 		if (minChanged) emit this->rawEvent("minimized", addr + (nw.minimized ? ",1" : ",0"));
 		if (fsChanged && h == this->mActive) emit this->rawEvent("fullscreen", nw.fullscreen ? "1" : "0");
 		emit this->windowChanged(h);
+		if (monChanged && h == this->mActive) this->updateFocusedMonitor();
 		if (titleChanged && h == this->mActive) {
 			emit this->rawEvent("activewindow", nw.appClass + ',' + nw.title);
 		}
@@ -553,17 +670,25 @@ void DesktopModel::updateActive(quintptr hwnd) {
 	this->updateFocusedMonitor();
 }
 
-void DesktopModel::updateFocusedMonitor() {
-	int id = this->mFocusedMonitor;
-	if (const auto* w = this->window(this->mActive)) id = w->monitorId;
-	if (id == this->mFocusedMonitor) return;
-	this->mFocusedMonitor = id;
+void DesktopModel::setFocusedMonitor(int id) {
 	QString name;
-	for (const auto& m: this->mMonitors)
-		if (m.id == id) name = m.name;
+	bool found = false;
+	for (const auto& m: this->mMonitors) {
+		if (m.id == id) {
+			name = m.name;
+			found = true;
+			break;
+		}
+	}
+	if (!found || id == this->mFocusedMonitor) return;
+	this->mFocusedMonitor = id;
 	emit this->rawEvent("focusedmon", name + ',' + this->workspaceName(this->mCurrent));
 	emit this->rawEvent("focusedmonv2", QString("%1,%2").arg(name).arg(this->mCurrent));
 	emit this->focusedMonitorChanged();
+}
+
+void DesktopModel::updateFocusedMonitor() {
+	if (const auto* w = this->window(this->mActive)) this->setFocusedMonitor(w->monitorId);
 }
 
 void DesktopModel::onWinEvent(unsigned long event, quintptr hwnd) {
@@ -707,6 +832,7 @@ bool DesktopModel::focusWindow(quintptr hwnd) {
 	if (this->mFake) {
 		this->mActive = hwnd;
 		emit this->activeWindowChanged();
+		this->updateFocusedMonitor();
 		return true;
 	}
 	auto h = toHwnd(hwnd);
@@ -720,6 +846,9 @@ bool DesktopModel::focusWindow(quintptr hwnd) {
 		in[1].ki.dwFlags = KEYEVENTF_KEYUP;
 		SendInput(2, in, sizeof(INPUT));
 		SetForegroundWindow(h);
+	}
+	if (hwnd == this->mActive || reinterpret_cast<quintptr>(GetForegroundWindow()) == hwnd) {
+		this->updateFocusedMonitor();
 	}
 	return true;
 }

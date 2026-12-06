@@ -162,6 +162,84 @@ bool dpms(bool on) {
 	return DefWindowProcW(hwnd, WM_SYSCOMMAND, SC_MONITORPOWER, 2) == 0;
 }
 
+bool focusMonitorFallback(const QString& targetIn) {
+	auto* model = DesktopModel::instance();
+	const auto& mons = model->monitors();
+	if (mons.isEmpty()) return false;
+	auto t = targetIn.trimmed();
+	if (t.isEmpty()) return false;
+	int curId = model->focusedMonitor();
+	qsizetype curIdx = 0;
+	for (qsizetype i = 0; i < mons.size(); i++) {
+		if (mons[i].id == curId) {
+			curIdx = i;
+			break;
+		}
+	}
+	int targetId = -1;
+	if (t.compare("current", Qt::CaseInsensitive) == 0) {
+		targetId = mons[curIdx].id;
+	} else if (t.startsWith('+') || t.startsWith('-')) {
+		bool ok = false;
+		int delta = t.toInt(&ok);
+		if (ok) {
+			qsizetype n = mons.size();
+			targetId = mons[((curIdx + delta) % n + n) % n].id;
+		}
+	} else {
+		const auto low = t.toLower();
+		int dir = -1; // 0:L, 1:R, 2:U, 3:D
+		if (low == "l" || low == "left") dir = 0;
+		else if (low == "r" || low == "right") dir = 1;
+		else if (low == "u" || low == "up" || low == "t" || low == "top") dir = 2;
+		else if (low == "d" || low == "down" || low == "b" || low == "bottom") dir = 3;
+		if (dir >= 0) {
+			const auto& src = mons[curIdx].physicalGeometry.isValid() ? mons[curIdx].physicalGeometry : mons[curIdx].geometry;
+			long long bestDist = -1;
+			for (const auto& m: mons) {
+				if (m.id == mons[curIdx].id) continue;
+				const auto& r = m.physicalGeometry.isValid() ? m.physicalGeometry : m.geometry;
+				long long dist = -1;
+				if (dir == 0 && r.center().x() < src.center().x()) dist = src.center().x() - r.center().x();
+				else if (dir == 1 && r.center().x() > src.center().x()) dist = r.center().x() - src.center().x();
+				else if (dir == 2 && r.center().y() < src.center().y()) dist = src.center().y() - r.center().y();
+				else if (dir == 3 && r.center().y() > src.center().y()) dist = r.center().y() - src.center().y();
+				if (dist >= 0 && (bestDist < 0 || dist < bestDist)) {
+					bestDist = dist;
+					targetId = m.id;
+				}
+			}
+		}
+		if (targetId < 0) {
+			for (const auto& m: mons) {
+				if (m.name.compare(t, Qt::CaseInsensitive) == 0 || m.description.compare(t, Qt::CaseInsensitive) == 0) {
+					targetId = m.id;
+					break;
+				}
+			}
+		}
+		if (targetId < 0) {
+			bool ok = false;
+			int n = t.toInt(&ok);
+			if (ok) {
+				for (const auto& m: mons)
+					if (m.id == n) targetId = m.id;
+				if (targetId < 0 && n >= 0 && n < mons.size()) targetId = mons[n].id;
+			}
+		}
+	}
+	if (targetId < 0) return false;
+	model->setFocusedMonitor(targetId);
+	int curWs = model->currentWorkspace();
+	for (auto h: model->windowOrder()) {
+		const auto* w = model->window(h);
+		if (w && w->monitorId == targetId && w->workspace == curWs && !w->minimized) {
+			return model->focusWindow(h);
+		}
+	}
+	return true;
+}
+
 bool moveTo(const QString& wsSpec, const QString& windowSpec, bool follow) {
 	auto* model = DesktopModel::instance();
 	auto id = resolveWorkspace(wsSpec);
@@ -203,7 +281,19 @@ int tilingLua(const QString& fn, const QVariantMap& args, const QString& single)
 	auto window = args.value("window").toString();
 	auto withWindow = [&](const QString& a) { return window.isEmpty() ? a : (a.isEmpty() ? window : a + "," + window); };
 	if (fn == "focus" && !dir.isEmpty()) return td("movefocus", dir);
+	if (fn == "focus" && args.contains("monitor")) return td("focusmonitor", args.value("monitor").toString());
+	if (fn == "focusmonitor") return td("focusmonitor", single.isEmpty() ? args.value("monitor").toString() : single);
 	if (fn == "window.move" && !dir.isEmpty()) return td("movewindow", dir);
+	if (fn == "window.move" && args.contains("monitor")) {
+		auto mon = args.value("monitor").toString().trimmed();
+		return td("movewindow", withWindow(mon.startsWith("mon:", Qt::CaseInsensitive) ? mon : "mon:" + mon));
+	}
+	if (fn == "movecurrentworkspacetomonitor" || fn == "workspace.move")
+		return td("movecurrentworkspacetomonitor", single.isEmpty() ? args.value("monitor").toString() : single);
+	if (fn == "swapactiveworkspaces") {
+		auto a = single.isEmpty() ? (args.value("m1").toString() + " " + args.value("m2").toString()).trimmed() : single;
+		return td("swapactiveworkspaces", a);
+	}
 	if (fn == "window.swap" && !dir.isEmpty()) return td("swapwindow", dir);
 	if (fn == "window.float") {
 		auto action = args.value("action", single).toString().toLower();
@@ -243,10 +333,12 @@ bool dispatchLua(const QString& fn, const QString& argText) {
 			auto id = resolveWorkspace(args.value("workspace").toString());
 			return id && model->switchWorkspace(id);
 		}
+		if (args.contains("monitor")) return focusMonitorFallback(args.value("monitor").toString());
 		if (args.contains("window")) return model->focusWindow(resolveWindow(window));
 		unsupported("hl.dsp.focus(" + argText + ")");
 		return false;
 	}
+	if (fn == "focusmonitor") return focusMonitorFallback(single.isEmpty() ? args.value("monitor").toString() : single);
 	if (fn == "window.move") {
 		if (args.contains("workspace")) {
 			auto follow = args.value("follow", "true").toString() != "false";
@@ -305,6 +397,7 @@ bool dispatchRequest(const QString& requestIn) {
 		return moveTo(ws, win, name == "movetoworkspace");
 	}
 	if (name == "focuswindow") return model->focusWindow(resolveWindow(arg));
+	if (name == "focusmonitor") return focusMonitorFallback(arg);
 	if (name == "killactive") return model->closeWindow(model->activeWindow());
 	if (name == "closewindow" || name == "killwindow") return model->closeWindow(resolveWindow(arg));
 	if (name == "exec" || name == "execr") {

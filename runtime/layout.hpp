@@ -22,6 +22,7 @@ struct Widget
     std::string positionReference = "work";
     std::wstring path, caption, monitorDevice;
     int monitor = 0, x = 24, y = 64, w = 160, h = 32;
+    bool allMonitors = false;
     bool logical = false, through = false;
     bool allowDrag = true, animate = true, brightnessShowPercent = true, showLabel = true, showIcon = true;
     std::string hoverExpansion = "off";
@@ -90,6 +91,7 @@ struct Profile
     bool reserve = false;
     bool hideWindowsTaskbar = false;
     bool islandEnabled = false;
+    std::string islandMonitor = "primary";
     std::string islandSignature;
     std::string dockBackdrop = "islands", topBarBackdrop = "islands";
     int dockOpacity = 100, topBarOpacity = 100;
@@ -274,10 +276,22 @@ inline Profile profileFrom(std::string bytes)
         profileFlag(island,"volume",volume);
         profileFlag(island,"brightness",brightness);
         profileFlag(island,"notifications",notifications);
+        if (island.object.count("monitor")) {
+            const auto &mon=island.object.at("monitor");
+            if (mon.kind==Value::String) {
+                if (mon.string.empty())
+                    throw std::runtime_error("Dynamic island monitor must not be empty");
+                p.islandMonitor=mon.string;
+            } else if (mon.kind==Value::Number && mon.number>=0 && std::floor(mon.number)==mon.number) {
+                p.islandMonitor=std::to_string(int(mon.number));
+            } else {
+                throw std::runtime_error("Invalid dynamic island monitor");
+            }
+        }
         if(p.islandEnabled)
             // The hover dashboard's options restart the island host too (Panels.exe validates them).
             p.islandSignature=std::to_string(int(volume)+2*int(brightness)+4*int(notifications))+json::dump(p.doc.get("theme"))+
-                json::dump(island.get("expandOnHover"))+json::dump(island.get("dashboard"));
+                json::dump(island.get("expandOnHover"))+json::dump(island.get("dashboard"))+"|"+p.islandMonitor;
     }
     profileChoice(p.doc,"dockBackdrop",p.dockBackdrop,{"islands","continuous"});
     profileChoice(p.doc,"topBarBackdrop",p.topBarBackdrop,{"islands","continuous"});
@@ -524,7 +538,29 @@ inline Profile profileFrom(std::string bytes)
         w.group = v.get("group").str("left");
         if (w.group != "left" && w.group != "right" && w.group != "center")
             throw std::runtime_error("Unknown group");
-        w.monitor = std::max(0, v.get("monitor").integer());
+        const auto &monVal = v.get("monitor");
+        if (monVal.kind == Value::String)
+        {
+            if (monVal.string == "all")
+            {
+                w.allMonitors = true;
+                w.monitor = 0;
+            }
+            else
+                throw std::runtime_error("Invalid widget monitor");
+        }
+        else if (monVal.kind == Value::Number)
+        {
+            w.monitor = std::max(0, int(monVal.number));
+        }
+        else if (monVal.kind == Value::Null)
+        {
+            w.monitor = 0;
+        }
+        else
+        {
+            throw std::runtime_error("Invalid widget monitor");
+        }
         w.x = std::clamp(v.get("x").integer(24), -131072, 131072);
         w.y = std::clamp(v.get("y").integer(64), -131072, 131072);
         w.w = std::clamp(v.get("width").integer(160), 16, 8192);
@@ -543,22 +579,43 @@ inline Profile profileFrom(std::string bytes)
     }
     return p;
 }
-// A widget pinned to a display by its device name (\\.\DISPLAYn) follows that name while Windows
-// still uses it. When no connected display has the name (Windows renumbered its displays after a
-// driver update, dock or sleep), the widget falls back to its display number, the same ordering
-// (primary first, then by name) Studio uses. Studio's DisplayOf applies the same rule.
+// A widget with monitor == "all" renders on every connected display.
+// A widget pinned to a display by its device name (\\.\DISPLAYn) only renders on that device and
+// never falls back onto another connected display that holds its previous index.
 inline bool onDisplay(const Widget &w, int index, const Display &d)
 {
+    if (w.allMonitors)
+        return true;
     if (w.monitorDevice.empty())
         return w.monitor == index;
-    if (_wcsicmp(w.monitorDevice.c_str(), d.name.c_str()) == 0)
-        return true;
-    if (!d.connected)
-        return false; // A display list without its peers: only an exact name can match.
-    const bool present = std::any_of(d.connected->begin(), d.connected->end(), [&](const std::wstring &name) {
-        return _wcsicmp(name.c_str(), w.monitorDevice.c_str()) == 0;
-    });
-    return !present && w.monitor == index;
+    return _wcsicmp(w.monitorDevice.c_str(), d.name.c_str()) == 0;
+}
+inline int resolveIslandMonitorIndex(const std::vector<Display> &ds, const std::string &monitorSetting)
+{
+    if (ds.empty())
+        return -1;
+    if (monitorSetting.empty() || monitorSetting == "primary")
+    {
+        for (size_t i = 0; i < ds.size(); ++i)
+            if (ds[i].primary)
+                return int(i);
+        return 0;
+    }
+    if (monitorSetting == "all")
+        return -1;
+    const bool digits = !monitorSetting.empty() &&
+                        std::all_of(monitorSetting.begin(), monitorSetting.end(),
+                                    [](unsigned char c) { return c >= '0' && c <= '9'; });
+    if (digits)
+    {
+        const unsigned long idx = strtoul(monitorSetting.c_str(), nullptr, 10);
+        return idx < ds.size() ? int(idx) : -1;
+    }
+    const std::wstring wname = wide(monitorSetting);
+    for (size_t i = 0; i < ds.size(); ++i)
+        if (_wcsicmp(ds[i].name.c_str(), wname.c_str()) == 0)
+            return int(i);
+    return -1;
 }
 // The kinds of readout a widget shows: its own type, or each part of a Combined widget.
 inline std::vector<std::string> widgetKinds(const Widget &w)

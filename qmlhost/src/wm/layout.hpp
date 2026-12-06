@@ -16,6 +16,7 @@
 #include <qhash.h>
 #include <qlist.h>
 #include <qrect.h>
+#include <qset.h>
 #include <qstring.h>
 #include <qstringlist.h>
 
@@ -161,6 +162,8 @@ public:
 	}
 	// Moves a window to another workspace/monitor (keeps floating state).
 	void moveWindow(WinId w, const WsKey& key, WinId focused);
+	// Clears stale Parked monitor keys and prunes empty WsKey entries when monitors are unplugged.
+	void pruneMissingMonitors(const QSet<QString>& activeMonitors);
 	bool setFloating(WinId w, bool floating, const QRect& rect, WinId focused);
 	bool setPseudo(WinId w, bool pseudo, const QSize& size);
 	// mode -1 clears. Only one fullscreen window per workspace (the previous one is cleared).
@@ -195,6 +198,8 @@ private:
 		QList<WinId> floatingOrder;
 	};
 	Ws& ws(const WsKey& key);
+	void pruneSpaceIfEmpty(const WsKey& key);
+	void pruneEmptySpaces();
 	QHash<WsKey, Ws> spaces;
 	QHash<WinId, WindowState> states;
 	QList<WinId> creation;

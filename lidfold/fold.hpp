@@ -49,6 +49,20 @@ struct Panel
     }
 };
 
+inline bool isInternalTechnology(DISPLAYCONFIG_VIDEO_OUTPUT_TECHNOLOGY tech)
+{
+    return tech == DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INTERNAL ||
+           tech == DISPLAYCONFIG_OUTPUT_TECHNOLOGY_DISPLAYPORT_EMBEDDED ||
+           tech == DISPLAYCONFIG_OUTPUT_TECHNOLOGY_UDI_EMBEDDED ||
+           tech == DISPLAYCONFIG_OUTPUT_TECHNOLOGY_LVDS;
+}
+
+inline bool canFoldPanel(const Panel &panel, double progress)
+{
+    return panel.internal && progress > 0.001 &&
+           panel.rect.right > panel.rect.left && panel.rect.bottom > panel.rect.top;
+}
+
 inline std::vector<std::wstring> internalDisplays()
 {
     std::vector<std::wstring> names;
@@ -61,10 +75,7 @@ inline std::vector<std::wstring> internalDisplays()
         return names;
     for (UINT32 i = 0; i < np; i++)
     {
-        auto tech = paths[i].targetInfo.outputTechnology;
-        if (tech != DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INTERNAL &&
-            tech != DISPLAYCONFIG_OUTPUT_TECHNOLOGY_DISPLAYPORT_EMBEDDED &&
-            tech != DISPLAYCONFIG_OUTPUT_TECHNOLOGY_UDI_EMBEDDED)
+        if (!isInternalTechnology(paths[i].targetInfo.outputTechnology))
             continue;
         DISPLAYCONFIG_SOURCE_DEVICE_NAME src{};
         src.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME;
@@ -79,12 +90,13 @@ inline std::vector<std::wstring> internalDisplays()
 
 inline bool findPanel(Panel &out, std::vector<std::string> *log = nullptr)
 {
+    out = Panel{};
     ComPtr<IDXGIFactory1> factory;
     if (FAILED(CreateDXGIFactory1(IID_PPV_ARGS(&factory))))
         return false;
     auto internal = internalDisplays();
-    HMONITOR primary = MonitorFromPoint(POINT{0, 0}, MONITOR_DEFAULTTOPRIMARY);
-    bool found = false;
+    if (internal.empty())
+        return false;
     ComPtr<IDXGIAdapter1> adapter;
     for (UINT a = 0; factory->EnumAdapters1(a, &adapter) != DXGI_ERROR_NOT_FOUND; a++, adapter.Reset())
     {
@@ -97,14 +109,13 @@ inline bool findPanel(Panel &out, std::vector<std::string> *log = nullptr)
             bool isInternal = false;
             for (auto &n : internal)
                 isInternal |= _wcsicmp(n.c_str(), d.DeviceName) == 0;
-            // The built-in panel wins; the primary display is the fallback for desktops and closed-lid docks.
-            if (isInternal || (!found && d.Monitor == primary))
+            if (isInternal)
             {
                 out.adapter = adapter;
                 out.output = output;
                 out.device = d.DeviceName;
                 out.rect = d.DesktopCoordinates;
-                out.internal = isInternal;
+                out.internal = true;
                 switch (d.Rotation)
                 {
                 case DXGI_MODE_ROTATION_ROTATE90: out.rotation = 1; break;
@@ -112,18 +123,12 @@ inline bool findPanel(Panel &out, std::vector<std::string> *log = nullptr)
                 case DXGI_MODE_ROTATION_ROTATE270: out.rotation = 3; break;
                 default: out.rotation = 0;
                 }
-                found = true;
-                if (isInternal)
-                {
-                    note(log, "display: " + std::string(out.describe()));
-                    return true;
-                }
+                note(log, "display: " + std::string(out.describe()));
+                return true;
             }
         }
     }
-    if (found)
-        note(log, "display: " + out.describe());
-    return found;
+    return false;
 }
 
 // ---- Shaders ---------------------------------------------------------------------------------------------------
@@ -673,7 +678,9 @@ public:
     bool visible = false, excluded = false;
     UINT width = 0, height = 0;
 
-    bool create(Renderer &r, const RECT &rc, WNDPROC proc, void *user, std::vector<std::string> *log = nullptr)
+    bool attached() const { return chain != nullptr; }
+
+    bool createWindow(const RECT &rc, WNDPROC proc, void *user, std::vector<std::string> *log = nullptr)
     {
         static const wchar_t cls[] = L"DesktopStudio.LidFold.Overlay";
         WNDCLASSEXW wc{sizeof wc};
@@ -681,8 +688,8 @@ public:
         wc.hInstance = GetModuleHandleW(nullptr);
         wc.lpszClassName = cls;
         RegisterClassExW(&wc);
-        width = UINT(rc.right - rc.left);
-        height = UINT(rc.bottom - rc.top);
+        width = UINT(std::max<LONG>(1, rc.right - rc.left));
+        height = UINT(std::max<LONG>(1, rc.bottom - rc.top));
         // Layered + transparent: every click and scroll goes to the windows underneath.
         hwnd = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT |
                                    WS_EX_LAYERED | WS_EX_NOREDIRECTIONBITMAP,
@@ -694,7 +701,11 @@ public:
         excluded = SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE) != FALSE;
         if (!excluded)
             note(log, "overlay: can't exclude itself from capture (needs Windows 10 2004+), frames freeze while folding");
-        return attach(r, log);
+        return true;
+    }
+    bool create(Renderer &r, const RECT &rc, WNDPROC proc, void *user, std::vector<std::string> *log = nullptr)
+    {
+        return createWindow(rc, proc, user, log) && attach(r, log);
     }
     void move(Renderer &r, const RECT &rc)
     {

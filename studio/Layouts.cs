@@ -254,7 +254,8 @@ namespace DesktopStudio
                     if(w.ContainsKey(key) && (N(w,key,0)<1 || N(w,key,0)>100))throw new FormatException(key+" must be a whole percentage between 1 and 100.");
                 foreach(string key in new[]{"width","height"}) if (N(w,key,0) < 1 || N(w,key,0) > 32768) throw new FormatException(key + " must be between 1 and 32768.");
                 foreach(string key in new[]{"x","y"}) if (N(w,key,Int32.MinValue) < -32768 || N(w,key,Int32.MaxValue) > 32768) throw new FormatException("Invalid widget position.");
-                if (N(w,"monitor",-1) < 0 || N(w,"monitor",-1) > 127) throw new FormatException("Invalid monitor.");
+                if (!(w.ContainsKey("monitor") && w["monitor"] is string && (string)w["monitor"] == "all")
+                    && (N(w,"monitor",-1) < 0 || N(w,"monitor",-1) > 127)) throw new FormatException("Invalid monitor.");
             }
             obj["widgets"] = new ArrayList(list);
             return obj;

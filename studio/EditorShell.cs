@@ -9,6 +9,7 @@ using System.Windows.Automation;
 using System.Windows.Controls;
 using System.Windows.Controls.Primitives;
 using System.Windows.Input;
+using System.Windows.Interop;
 using System.Windows.Media;
 using System.Windows.Threading;
 using System.Web.Script.Serialization;
@@ -708,26 +709,61 @@ namespace DesktopStudio
     // studio-window.json (never in layout.json, which the runtime watches).
     internal static class EditorPlacement
     {
+        [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential)]
+        struct NativeRect{public int Left,Top,Right,Bottom;}
+        [System.Runtime.InteropServices.DllImport("user32.dll")]
+        static extern bool GetWindowRect(IntPtr hwnd,out NativeRect rect);
+        [System.Runtime.InteropServices.DllImport("user32.dll")]
+        static extern bool SetWindowPos(IntPtr hwnd,IntPtr after,int x,int y,int width,int height,uint flags);
+        [System.Runtime.InteropServices.DllImport("user32.dll")]
+        static extern bool IsZoomed(IntPtr hwnd);
+        [System.Runtime.InteropServices.DllImport("user32.dll")]
+        static extern bool IsIconic(IntPtr hwnd);
+        [System.Runtime.InteropServices.DllImport("user32.dll")]
+        static extern IntPtr MonitorFromPoint(System.Drawing.Point pt,uint flags);
+        [System.Runtime.InteropServices.DllImport("shcore.dll")]
+        static extern int GetDpiForMonitor(IntPtr monitor,int type,out uint x,out uint y);
+
+        sealed class WindowTrack
+        {
+            internal Rect NormalPixels=Rect.Empty;
+            internal bool Hooked;
+            internal bool Restoring;
+        }
+        static readonly System.Runtime.CompilerServices.ConditionalWeakTable<Window,WindowTrack> Tracks=
+            new System.Runtime.CompilerServices.ConditionalWeakTable<Window,WindowTrack>();
+
         internal static string FileFor(string profile){return Path.Combine(Path.GetDirectoryName(profile),"studio-window.json");}
 
         // The first window fills most of a large monitor and fits inside a small one.
-        internal static Rect DefaultBounds(Rect work)
+        internal static Rect DefaultBounds(Rect work){return DefaultBounds(work,1,1);}
+        internal static Rect DefaultBounds(Rect work,double scaleX,double scaleY)
         {
-            double w=Math.Min(work.Width*.94,Math.Max(1190,work.Width*.72));
-            double h=Math.Min(work.Height*.94,Math.Max(778,work.Height*.84));
+            double sx=scaleX>0?scaleX:1,sy=scaleY>0?scaleY:1;
+            double w=Math.Min(work.Width*.94,Math.Max(1190*sx,work.Width*.72));
+            double h=Math.Min(work.Height*.94,Math.Max(778*sy,work.Height*.84));
             return new Rect(work.Left+(work.Width-w)/2,work.Top+(work.Height-h)/2,w,h);
+        }
+
+        internal static Rect BestWorkArea(Rect rect,IList<Rect> works,out double bestArea)
+        {
+            bestArea=0;
+            if(works==null || works.Count==0)return rect;
+            Rect best=works[0];
+            foreach(var work in works){
+                var overlap=Rect.Intersect(rect,work);
+                double area=overlap.IsEmpty?0:overlap.Width*overlap.Height;
+                if(area>bestArea){bestArea=area;best=work;}
+            }
+            return best;
         }
 
         // A saved rectangle moved fully onto the work area it overlaps most, shrunk to fit it.
         internal static Rect Fit(Rect saved,IList<Rect> works,Size minimum)
         {
             if(works==null || works.Count==0)return saved;
-            Rect best=works[0];double bestArea=0;
-            foreach(var work in works){
-                var overlap=Rect.Intersect(saved,work);
-                double area=overlap.IsEmpty?0:overlap.Width*overlap.Height;
-                if(area>bestArea){bestArea=area;best=work;}
-            }
+            double bestArea;
+            Rect best=BestWorkArea(saved,works,out bestArea);
             if(bestArea<=0 || saved.Width<=0 || saved.Height<=0)return DefaultBounds(works[0]);
             double width=Math.Min(best.Width,Math.Max(Math.Min(minimum.Width,best.Width),saved.Width));
             double height=Math.Min(best.Height,Math.Max(Math.Min(minimum.Height,best.Height),saved.Height));
@@ -736,48 +772,165 @@ namespace DesktopStudio
             return new Rect(left,top,width,height);
         }
 
-        // Work areas in WPF units (scaled by the primary display, as Window.Left and Top are).
+        // Work areas in physical pixels, primary display first.
         internal static List<Rect> WorkAreas()
         {
             var list=new List<Rect>();
-            Rect primary=SystemParameters.WorkArea;
-            double scale=1;
             try{
-                var screens=System.Windows.Forms.Screen.AllScreens;
-                var main=System.Windows.Forms.Screen.PrimaryScreen;
-                if(main!=null && primary.Width>0)scale=main.WorkingArea.Width/primary.Width;
-                if(scale<=0)scale=1;
-                list.Add(primary);
+                var screens=System.Windows.Forms.Screen.AllScreens
+                    .OrderByDescending(s=>s.Primary)
+                    .ThenBy(s=>s.DeviceName,StringComparer.Ordinal);
                 foreach(var s in screens){
-                    if(s.Primary)continue;
-                    list.Add(new Rect(s.WorkingArea.Left/scale,s.WorkingArea.Top/scale,s.WorkingArea.Width/scale,s.WorkingArea.Height/scale));
+                    var w=s.WorkingArea;
+                    if(w.Width>0 && w.Height>0)list.Add(new Rect(w.Left,w.Top,w.Width,w.Height));
                 }
-            }catch(Exception){if(list.Count==0)list.Add(primary);}
+            }catch(Exception){}
+            if(list.Count==0){
+                Rect primary=SystemParameters.WorkArea;
+                list.Add(primary);
+            }
             return list;
+        }
+
+        internal static void ScaleForWork(Rect work,out double scaleX,out double scaleY)
+        {
+            scaleX=1;scaleY=1;
+            try{
+                var pt=new System.Drawing.Point((int)Math.Round(work.Left+work.Width/2),(int)Math.Round(work.Top+work.Height/2));
+                uint dx,dy;
+                if(GetDpiForMonitor(MonitorFromPoint(pt,2),0,out dx,out dy)==0 && dx>0 && dy>0){
+                    scaleX=dx/96.0;scaleY=dy/96.0;return;
+                }
+            }catch(DllNotFoundException){}catch(EntryPointNotFoundException){}
+        }
+
+        internal static void PrimaryScale(out double scaleX,out double scaleY)
+        {
+            scaleX=1;scaleY=1;
+            try{
+                uint dx,dy;
+                if(GetDpiForMonitor(MonitorFromPoint(new System.Drawing.Point(0,0),1),0,out dx,out dy)==0 && dx>0 && dy>0){
+                    scaleX=dx/96.0;scaleY=dy/96.0;return;
+                }
+            }catch(DllNotFoundException){}catch(EntryPointNotFoundException){}
+            try{
+                var main=System.Windows.Forms.Screen.PrimaryScreen;
+                Rect primary=SystemParameters.WorkArea;
+                if(main!=null && primary.Width>0 && primary.Height>0){
+                    scaleX=main.WorkingArea.Width/primary.Width;
+                    scaleY=main.WorkingArea.Height/primary.Height;
+                }
+            }catch(Exception){}
+            if(scaleX<=0)scaleX=1;
+            if(scaleY<=0)scaleY=1;
+        }
+
+        internal static Size TargetMinimumDip(Rect targetWork,double scaleX,double scaleY)
+        {
+            double sx=scaleX>0?scaleX:1,sy=scaleY>0?scaleY:1;
+            return new Size(Math.Min(960,targetWork.Width/sx),Math.Min(540,targetWork.Height/sy));
+        }
+
+        internal static Rect FitPhysical(Rect candidate,IList<Rect> works,out Rect targetWork,out double scaleX,out double scaleY)
+        {
+            double bestArea;
+            targetWork=BestWorkArea(candidate,works,out bestArea);
+            if(bestArea<=0 || candidate.Width<=0 || candidate.Height<=0){
+                targetWork=works[0];
+                ScaleForWork(targetWork,out scaleX,out scaleY);
+                return DefaultBounds(targetWork,scaleX,scaleY);
+            }
+            ScaleForWork(targetWork,out scaleX,out scaleY);
+            var minDip=TargetMinimumDip(targetWork,scaleX,scaleY);
+            return Fit(candidate,works,new Size(minDip.Width*scaleX,minDip.Height*scaleY));
+        }
+
+        internal static Rect ResolveSavedBounds(Json saved,IList<Rect> works,double primaryScaleX,double primaryScaleY,out bool maximized,out bool wide,out Rect targetWork,out double targetScaleX,out double targetScaleY)
+        {
+            maximized=false;wide=false;
+            targetWork=works[0];
+            ScaleForWork(targetWork,out targetScaleX,out targetScaleY);
+            Rect bounds=DefaultBounds(targetWork,targetScaleX,targetScaleY);
+            if(saved==null)return bounds;
+            double l=Number(saved,"left"),t=Number(saved,"top"),w=Number(saved,"width"),h=Number(saved,"height");
+            if(w>0 && h>0 && !Double.IsNaN(l) && !Double.IsNaN(t)){
+                object unitsObj;
+                bool isPx=saved.TryGetValue("units",out unitsObj) && String.Equals(unitsObj as string,"px",StringComparison.OrdinalIgnoreCase);
+                if(!isPx){
+                    double px=primaryScaleX>0?primaryScaleX:1,py=primaryScaleY>0?primaryScaleY:1;
+                    l*=px;t*=py;w*=px;h*=py;
+                }
+                bounds=FitPhysical(new Rect(l,t,w,h),works,out targetWork,out targetScaleX,out targetScaleY);
+            }
+            maximized=saved.ContainsKey("maximized") && saved["maximized"] is bool && (bool)saved["maximized"];
+            wide=saved.ContainsKey("wideInspector") && saved["wideInspector"] is bool && (bool)saved["wideInspector"];
+            return bounds;
+        }
+
+        static WindowTrack Track(Window window)
+        {
+            var track=Tracks.GetOrCreateValue(window);
+            if(!track.Hooked){
+                track.Hooked=true;
+                Action record=()=>{
+                    if(track.Restoring || !window.IsLoaded || !window.IsVisible || window.WindowState!=WindowState.Normal)return;
+                    var hwnd=new WindowInteropHelper(window).Handle;
+                    if(hwnd==IntPtr.Zero || IsIconic(hwnd) || IsZoomed(hwnd))return;
+                    NativeRect nr;
+                    if(GetWindowRect(hwnd,out nr) && nr.Right>nr.Left && nr.Bottom>nr.Top)
+                        track.NormalPixels=new Rect(nr.Left,nr.Top,nr.Right-nr.Left,nr.Bottom-nr.Top);
+                };
+                window.LocationChanged+=delegate{record();};
+                window.SizeChanged+=delegate{record();};
+                window.StateChanged+=delegate{record();};
+            }
+            return track;
+        }
+
+        static void ApplyPixelBounds(IntPtr hwnd,Rect r)
+        {
+            if(hwnd==IntPtr.Zero || r.IsEmpty || r.Width<=0 || r.Height<=0)return;
+            const uint flags=0x0004|0x0010|0x0200; // SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER
+            SetWindowPos(hwnd,IntPtr.Zero,(int)Math.Round(r.Left),(int)Math.Round(r.Top),
+                Math.Max(1,(int)Math.Round(r.Width)),Math.Max(1,(int)Math.Round(r.Height)),flags);
         }
 
         internal static void Restore(Window window,string file,out bool wide)
         {
             wide=false;
             var works=WorkAreas();
-            Rect primary=works[0];
-            // Minimums never exceed a small display's work area.
-            window.MinWidth=Math.Min(960,primary.Width);window.MinHeight=Math.Min(540,primary.Height);
-            var size=new Size(window.MinWidth,window.MinHeight);
-            Rect bounds=DefaultBounds(primary);bool maximized=false;
+            double primaryX,primaryY;PrimaryScale(out primaryX,out primaryY);
+            Json saved=null;
             try{
-                if(File.Exists(file)){
-                    var saved=new JavaScriptSerializer().DeserializeObject(File.ReadAllText(file)) as Json;
-                    if(saved!=null){
-                        double l=Number(saved,"left"),t=Number(saved,"top"),w=Number(saved,"width"),h=Number(saved,"height");
-                        if(w>0 && h>0 && !Double.IsNaN(l) && !Double.IsNaN(t))bounds=Fit(new Rect(l,t,w,h),works,size);
-                        maximized=saved.ContainsKey("maximized") && saved["maximized"] is bool && (bool)saved["maximized"];
-                        wide=saved.ContainsKey("wideInspector") && saved["wideInspector"] is bool && (bool)saved["wideInspector"];
-                    }
-                }
+                if(File.Exists(file))saved=new JavaScriptSerializer().DeserializeObject(File.ReadAllText(file)) as Json;
             }catch(Exception){/* A damaged file falls back to the default size. */}
+            bool maximized;Rect targetWork;double targetX,targetY;
+            Rect bounds=ResolveSavedBounds(saved,works,primaryX,primaryY,out maximized,out wide,out targetWork,out targetX,out targetY);
+            var minDip=TargetMinimumDip(targetWork,targetX,targetY);
+            window.MinWidth=minDip.Width;window.MinHeight=minDip.Height;
+            var track=Track(window);
+            track.NormalPixels=bounds;
             window.WindowStartupLocation=WindowStartupLocation.Manual;
-            window.Left=bounds.Left;window.Top=bounds.Top;window.Width=bounds.Width;window.Height=bounds.Height;
+            window.Left=bounds.Left/primaryX;window.Top=bounds.Top/primaryY;
+            window.Width=bounds.Width/targetX;window.Height=bounds.Height/targetY;
+            EventHandler onDpi=null;
+            onDpi=delegate{
+                if(track.Restoring){
+                    var h=new WindowInteropHelper(window).Handle;
+                    ApplyPixelBounds(h,bounds);
+                }
+            };
+            window.DpiChanged+=(s,e)=>onDpi(s,e);
+            window.SourceInitialized+=delegate{
+                var hwnd=new WindowInteropHelper(window).Handle;
+                if(hwnd==IntPtr.Zero)return;
+                track.Restoring=true;
+                try{
+                    ApplyPixelBounds(hwnd,bounds);
+                    ApplyPixelBounds(hwnd,bounds);
+                }finally{track.Restoring=false;}
+                if(maximized)window.WindowState=WindowState.Maximized;
+            };
             if(maximized)window.WindowState=WindowState.Maximized;
         }
 
@@ -791,24 +944,82 @@ namespace DesktopStudio
         internal static void Save(Window window,string file,bool wide)
         {
             try{
-                Rect r=window.WindowState==WindowState.Normal?new Rect(window.Left,window.Top,window.ActualWidth,window.ActualHeight):window.RestoreBounds;
+                Rect r=Rect.Empty;
+                var hwnd=new WindowInteropHelper(window).Handle;
+                if(hwnd!=IntPtr.Zero && window.WindowState==WindowState.Normal && !IsIconic(hwnd) && !IsZoomed(hwnd)){
+                    NativeRect nr;
+                    if(GetWindowRect(hwnd,out nr) && nr.Right>nr.Left && nr.Bottom>nr.Top)
+                        r=new Rect(nr.Left,nr.Top,nr.Right-nr.Left,nr.Bottom-nr.Top);
+                }
+                WindowTrack track;
+                if((r.IsEmpty || r.Width<=0) && Tracks.TryGetValue(window,out track) && !track.NormalPixels.IsEmpty)
+                    r=track.NormalPixels;
+                if(r.IsEmpty || r.Width<=0){
+                    Rect dip=window.WindowState==WindowState.Normal?new Rect(window.Left,window.Top,window.ActualWidth>0?window.ActualWidth:window.Width,window.ActualHeight>0?window.ActualHeight:window.Height):window.RestoreBounds;
+                    if(dip.IsEmpty || dip.Width<=0 || Double.IsInfinity(dip.Width))return;
+                    double sx,sy;PrimaryScale(out sx,out sy);
+                    r=new Rect(dip.Left*sx,dip.Top*sy,dip.Width*sx,dip.Height*sy);
+                }
                 if(r.IsEmpty || r.Width<=0 || Double.IsInfinity(r.Width))return;
                 var data=new Json{{"left",Math.Round(r.Left)},{"top",Math.Round(r.Top)},{"width",Math.Round(r.Width)},{"height",Math.Round(r.Height)},
-                    {"maximized",window.WindowState==WindowState.Maximized},{"wideInspector",wide}};
+                    {"units","px"},{"maximized",window.WindowState==WindowState.Maximized},{"wideInspector",wide}};
                 Directory.CreateDirectory(Path.GetDirectoryName(file));
                 File.WriteAllText(file,new JavaScriptSerializer().Serialize(data),new System.Text.UTF8Encoding(false));
             }catch(Exception){/* Losing the window size is not worth an error at exit. */}
         }
 
-        // Moves a restored window back onto a connected display.
+        // Moves a restored or maximized window back onto a connected display.
         internal static void KeepOnScreen(Window window)
         {
             try{
                 var works=WorkAreas();
-                var current=new Rect(window.Left,window.Top,window.ActualWidth>0?window.ActualWidth:window.Width,window.ActualHeight>0?window.ActualHeight:window.Height);
-                var fitted=Fit(current,works,new Size(window.MinWidth,window.MinHeight));
-                if(fitted==current)return;
-                window.Left=fitted.Left;window.Top=fitted.Top;window.Width=fitted.Width;window.Height=fitted.Height;
+                var track=Track(window);
+                var hwnd=new WindowInteropHelper(window).Handle;
+                if(hwnd==IntPtr.Zero){
+                    var current=new Rect(window.Left,window.Top,window.ActualWidth>0?window.ActualWidth:window.Width,window.ActualHeight>0?window.ActualHeight:window.Height);
+                    double sx,sy;ScaleForWork(works[0],out sx,out sy);
+                    var minDip=TargetMinimumDip(works[0],sx,sy);
+                    window.MinWidth=minDip.Width;window.MinHeight=minDip.Height;
+                    var fitted=Fit(current,works,minDip);
+                    if(fitted==current)return;
+                    window.Left=fitted.Left;window.Top=fitted.Top;window.Width=fitted.Width;window.Height=fitted.Height;
+                    return;
+                }
+                if(!track.NormalPixels.IsEmpty){
+                    Rect normWork;double nsx,nsy;
+                    track.NormalPixels=FitPhysical(track.NormalPixels,works,out normWork,out nsx,out nsy);
+                }
+                if(IsIconic(hwnd) || window.WindowState==WindowState.Minimized)return;
+                NativeRect nr;
+                if(!GetWindowRect(hwnd,out nr) || nr.Right<=nr.Left || nr.Bottom<=nr.Top)return;
+                var px=new Rect(nr.Left,nr.Top,nr.Right-nr.Left,nr.Bottom-nr.Top);
+                bool zoomed=window.WindowState==WindowState.Maximized || IsZoomed(hwnd);
+                if(zoomed){
+                    double overlap;
+                    var targetWork=BestWorkArea(px,works,out overlap);
+                    if(overlap<=0)targetWork=works[0];
+                    double sx,sy;ScaleForWork(targetWork,out sx,out sy);
+                    var minDip=TargetMinimumDip(targetWork,sx,sy);
+                    window.MinWidth=minDip.Width;window.MinHeight=minDip.Height;
+                    if(Math.Abs(px.Left-targetWork.Left)>.5 || Math.Abs(px.Top-targetWork.Top)>.5 ||
+                       Math.Abs(px.Width-targetWork.Width)>.5 || Math.Abs(px.Height-targetWork.Height)>.5){
+                        ApplyPixelBounds(hwnd,targetWork);
+                    }
+                    return;
+                }
+                Rect work;double wsx,wsy;
+                var fit=FitPhysical(px,works,out work,out wsx,out wsy);
+                var dip=TargetMinimumDip(work,wsx,wsy);
+                window.MinWidth=dip.Width;window.MinHeight=dip.Height;
+                track.NormalPixels=fit;
+                if(Math.Abs(fit.Left-px.Left)>.5 || Math.Abs(fit.Top-px.Top)>.5 ||
+                   Math.Abs(fit.Width-px.Width)>.5 || Math.Abs(fit.Height-px.Height)>.5){
+                    track.Restoring=true;
+                    try{
+                        ApplyPixelBounds(hwnd,fit);
+                        ApplyPixelBounds(hwnd,fit);
+                    }finally{track.Restoring=false;}
+                }
             }catch(Exception){}
         }
     }

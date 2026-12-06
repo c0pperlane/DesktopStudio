@@ -209,7 +209,7 @@ namespace DesktopStudio
             AutomationProperties.SetName(picker,"Choose "+title);
             picker.Click+=delegate{
                 using(var dialog=new Forms.ColorDialog{FullOpen=true,Color=System.Drawing.ColorTranslator.FromHtml(first)}){
-                    var owner=new Forms.NativeWindow();owner.AssignHandle(new System.Windows.Interop.WindowInteropHelper(window).Handle);
+                    var owner=new Forms.NativeWindow();owner.AssignHandle(ActiveWindowHandle);
                     try{
                         if(dialog.ShowDialog(owner)!=Forms.DialogResult.OK)return;
                         var c=dialog.Color;var v=String.Format("#{0:X2}{1:X2}{2:X2}",c.R,c.G,c.B);
@@ -307,7 +307,13 @@ namespace DesktopStudio
             MergedCheck("Enabled",items,total,w=>Format.B(w,"enabled",true),(w,v)=>w["enabled"]=v);
             MergedChoice("Surface",items,total,Format.SurfaceNames,w=>Array.IndexOf(Format.Surfaces,Format.S(w,"surface")),
                 (w,i)=>Format.MoveToSurface(w,Format.Surfaces[i]));
-            MergedChoice("Display",items,total,Get<ComboBox>("Displays").Items.Cast<string>().ToArray(),DisplayOf,SetDisplay);
+            var monitorsList=Get<ComboBox>("Displays").Items.Cast<string>().Concat(new[]{"All displays"}).ToArray();
+            int allIndex=monitorsList.Length-1;
+            MergedChoice("Display",items,total,monitorsList,DisplayChoiceOf,(w,i)=>{
+                if(i==allIndex){SetDisplayAll(w);return;}
+                SetDisplay(w,i);
+                SelectPreviewDisplay(i);
+            });
             var bars=items.Where(w=>Format.IsBar(Format.S(w,"surface"))).ToArray();
             var free=items.Except(bars).ToArray();
             bool vertical=bars.Any(w=>Format.Vertical(Format.Edge(layout,Format.S(w,"surface"))));

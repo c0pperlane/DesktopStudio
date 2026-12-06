@@ -38,11 +38,14 @@ namespace DesktopStudio.Panels
         HwndSource source;
 
         readonly IslandAnchor anchor;
+        readonly string targetMonitor;
         Frame Rest {get{return new Frame(IslandFace.IdleWidth,face.RestHeight,0,0);}}
-        internal IslandWindow(Json layout):this(layout,null){}
-        internal IslandWindow(Json layout,IslandAnchor bar)
+        internal IslandWindow(Json layout):this(layout,null,null){}
+        internal IslandWindow(Json layout,IslandAnchor bar):this(layout,bar,null){}
+        internal IslandWindow(Json layout,IslandAnchor bar,string monitor)
         {
             anchor=bar;
+            targetMonitor=monitor;
             Title="Desktop Studio Dynamic Island";
             WindowStyle=WindowStyle.None;ResizeMode=ResizeMode.NoResize;
             AllowsTransparency=true;Background=Brushes.Transparent;
@@ -84,26 +87,60 @@ namespace DesktopStudio.Panels
             positionQueued=true;
             Dispatcher.BeginInvoke((Action)delegate{positionQueued=false;if(!closed)PositionWindow();},DispatcherPriority.Loaded);
         }
+        internal struct MonitorEntry { internal IntPtr Handle; internal string Device; internal bool Primary; internal NativeRect Bounds; }
+        internal static List<MonitorEntry> ConnectedMonitors()
+        {
+            var list=new List<MonitorEntry>();
+            EnumDisplayMonitors(IntPtr.Zero,IntPtr.Zero,(IntPtr m,IntPtr dc,ref NativeRect r,IntPtr data)=>{
+                var info=new MonitorInfoEx{Size=Marshal.SizeOf(typeof(MonitorInfoEx))};
+                if(GetMonitorInfoEx(m,ref info))
+                    list.Add(new MonitorEntry{Handle=m,Device=info.Device??"",Primary=(info.Flags&1)!=0,Bounds=info.Monitor});
+                return true;
+            },IntPtr.Zero);
+            list.Sort((a,b)=>a.Primary!=b.Primary?(a.Primary?-1:1):String.Compare(a.Device,b.Device,StringComparison.Ordinal));
+            return list;
+        }
+        internal static IntPtr ResolveMonitor(string spec)
+        {
+            if(String.IsNullOrWhiteSpace(spec) || String.Equals(spec,"primary",StringComparison.OrdinalIgnoreCase))
+                return MonitorFromWindow(IntPtr.Zero,1);
+            var list=ConnectedMonitors();
+            int index;
+            if(Int32.TryParse(spec,out index) && index>=0 && index<list.Count)
+                return list[index].Handle;
+            foreach(var m in list)
+                if(String.Equals(m.Device,spec,StringComparison.OrdinalIgnoreCase))return m.Handle;
+            return MonitorFromWindow(IntPtr.Zero,1);
+        }
+        internal static string MonitorDeviceAt(int x,int y)
+        {
+            var m=MonitorFromPoint(new NativePoint{X=x,Y=y},2);
+            var info=new MonitorInfoEx{Size=Marshal.SizeOf(typeof(MonitorInfoEx))};
+            return GetMonitorInfoEx(m,ref info)?info.Device:null;
+        }
         void PositionWindow()
         {
             if(source==null)return;
+            var monitor=ResolveMonitor(targetMonitor);
             if(anchor!=null){
                 // Hang from the bar's lower edge, covering its bottom border so no seam shows.
                 var bar=MonitorFromPoint(new NativePoint{X=(anchor.Left+anchor.Right)/2,Y=(anchor.Top+anchor.Bottom)/2},2);
-                uint ax,ay;
-                if(GetDpiForMonitor(bar,0,out ax,out ay)!=0 || ax==0 || ay==0){ax=ay=96;}
-                double sx=ax/96.0,sy=ay/96.0;
-                // An item narrower than the island (such as a centred date) is joined through a neck
-                // as wide as the item's flat lower edge; a full-width bar keeps the straight attachment.
-                double itemWidth=(anchor.Right-anchor.Left)/sx,itemHeight=(anchor.Bottom-anchor.Top)/sy;
-                double flat=itemWidth-2*Math.Min(face.Radius,itemHeight/2);
-                face.Neck=itemWidth<IslandFace.NoticeWidth && flat>8?flat:0;
-                Width=SurfaceWidth;Height=SurfaceHeight+face.NeckExtra;
-                int pw=(int)Math.Round(Width*sx),ph=(int)Math.Round(Height*sy),overlap=Math.Max(1,(int)Math.Round(1.5*sy));
-                SetWindowPos(source.Handle,new IntPtr(-1),(anchor.Left+anchor.Right-pw)/2,anchor.Bottom-overlap,pw,ph,0x0010);
-                return;
+                if(String.IsNullOrEmpty(targetMonitor) || String.Equals(targetMonitor,"primary",StringComparison.OrdinalIgnoreCase) || bar==monitor){
+                    uint ax,ay;
+                    if(GetDpiForMonitor(bar,0,out ax,out ay)!=0 || ax==0 || ay==0){ax=ay=96;}
+                    double sx=ax/96.0,sy=ay/96.0;
+                    // An item narrower than the island (such as a centred date) is joined through a neck
+                    // as wide as the item's flat lower edge; a full-width bar keeps the straight attachment.
+                    double itemWidth=(anchor.Right-anchor.Left)/sx,itemHeight=(anchor.Bottom-anchor.Top)/sy;
+                    double flat=itemWidth-2*Math.Min(face.Radius,itemHeight/2);
+                    face.Neck=itemWidth<IslandFace.NoticeWidth && flat>8?flat:0;
+                    Width=SurfaceWidth;Height=SurfaceHeight+face.NeckExtra;
+                    int pw=(int)Math.Round(Width*sx),ph=(int)Math.Round(Height*sy),overlap=Math.Max(1,(int)Math.Round(1.5*sy));
+                    SetWindowPos(source.Handle,new IntPtr(-1),(anchor.Left+anchor.Right-pw)/2,anchor.Bottom-overlap,pw,ph,0x0010);
+                    return;
+                }
             }
-            var monitor=MonitorFromWindow(IntPtr.Zero,1);
+            face.Neck=0;
             var info=new MonitorInfo{Size=Marshal.SizeOf(typeof(MonitorInfo))};
             if(!GetMonitorInfo(monitor,ref info))return;
             uint dx,dy;
@@ -121,14 +158,18 @@ namespace DesktopStudio.Panels
             if(msg==0x02E0 || msg==0x007E)QueuePosition();
             return IntPtr.Zero;
         }
-        [StructLayout(LayoutKind.Sequential)]struct NativeRect{internal int Left,Top,Right,Bottom;}
+        [StructLayout(LayoutKind.Sequential)]internal struct NativeRect{internal int Left,Top,Right,Bottom;}
         [StructLayout(LayoutKind.Sequential)]struct MonitorInfo{internal int Size;internal NativeRect Monitor,Work;internal uint Flags;}
+        [StructLayout(LayoutKind.Sequential,CharSet=CharSet.Unicode)]struct MonitorInfoEx{internal int Size;internal NativeRect Monitor,Work;internal uint Flags;[MarshalAs(UnmanagedType.ByValTStr,SizeConst=32)]internal string Device;}
+        delegate bool EnumMonitorsProc(IntPtr monitor,IntPtr dc,ref NativeRect area,IntPtr data);
+        [DllImport("user32.dll")]static extern bool EnumDisplayMonitors(IntPtr dc,IntPtr clip,EnumMonitorsProc proc,IntPtr data);
         [DllImport("user32.dll",EntryPoint="GetWindowLongPtrW")]static extern IntPtr GetWindowLongPtr(IntPtr hwnd,int index);
         [DllImport("user32.dll",EntryPoint="SetWindowLongPtrW")]static extern IntPtr SetWindowLongPtr(IntPtr hwnd,int index,IntPtr value);
         [DllImport("user32.dll")]static extern IntPtr MonitorFromWindow(IntPtr hwnd,uint flags);
         [StructLayout(LayoutKind.Sequential)]struct NativePoint{internal int X,Y;}
         [DllImport("user32.dll")]static extern IntPtr MonitorFromPoint(NativePoint point,uint flags);
         [DllImport("user32.dll",CharSet=CharSet.Unicode)]static extern bool GetMonitorInfo(IntPtr monitor,ref MonitorInfo info);
+        [DllImport("user32.dll",EntryPoint="GetMonitorInfoW",CharSet=CharSet.Unicode)]static extern bool GetMonitorInfoEx(IntPtr monitor,ref MonitorInfoEx info);
         [DllImport("shcore.dll")]static extern int GetDpiForMonitor(IntPtr monitor,int mode,out uint dx,out uint dy);
         [DllImport("user32.dll")]static extern bool SetWindowPos(IntPtr hwnd,IntPtr after,int x,int y,int width,int height,uint flags);
 
@@ -352,6 +393,9 @@ namespace DesktopStudio.Panels
                 if(pixels[(1*392+196)*4+3]==0 || pixels[(1*392+60)*4+3]!=0 || pixels[(40*392+60)*4+3]==0)
                     throw new Exception("The island neck did not join the item above.");
             }finally{hung.Close();}
+            var mons=ConnectedMonitors();
+            if(mons.Count==0 || ResolveMonitor("primary")==IntPtr.Zero || ResolveMonitor("0")!=mons[0].Handle || ResolveMonitor(mons[0].Device)!=mons[0].Handle)
+                throw new Exception("Dynamic island monitor resolution failed.");
         }
     }
 }

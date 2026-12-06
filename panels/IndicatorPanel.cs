@@ -74,11 +74,13 @@ namespace DesktopStudio.Panels
         readonly ComboBox displays;
         readonly IndicatorAudio audio;
         ManagementEventWatcher brightnessEvents;
-        List<BrightnessDisplay> monitors;
+        MonitorBrightness monitorBrightness;
+        readonly List<MonitorBrightness> retiredBrightness=new List<MonitorBrightness>();
+        List<MonitorBrightness.Display> monitors;
         bool changing,muted,writing,closeAfterWrite;
         volatile bool closed;
         int discovery;
-        readonly Dictionary<BrightnessDisplay,int> brightnessQueue=new Dictionary<BrightnessDisplay,int>();
+        readonly Dictionary<MonitorBrightness.Display,int> brightnessQueue=new Dictionary<MonitorBrightness.Display,int>();
         readonly DispatcherTimer brightnessCommit;
         // Compact: the control center's rows, without the button row; the speaker glyph mutes.
         internal IndicatorControls(PanelWindow host,bool brightness,bool compactRow=false)
@@ -126,7 +128,7 @@ namespace DesktopStudio.Panels
                 int v=IndicatorPanel.Percent(slider.Value);SetText(v);
                 if(light){
                     var active=CurrentDisplay();if(active==null)return;
-                    brightnessQueue[active]=IndicatorBrightness.SupportedLevel(v,active.Levels);
+                    brightnessQueue[active]=active.Wmi!=null?IndicatorBrightness.SupportedLevel(v,active.Wmi.Levels):v;
                     brightnessCommit.Stop();brightnessCommit.Start();
                 }else try{audio.Set(v);}catch(Exception e){AudioUnavailable(e);}
             };
@@ -142,9 +144,12 @@ namespace DesktopStudio.Panels
                     SystemEvents.DisplaySettingsChanged-=DisplayChanged;
                     brightnessCommit.Stop();
                     if(brightnessEvents!=null){try{brightnessEvents.Stop();}catch(ManagementException){}brightnessEvents.Dispose();brightnessEvents=null;}
+                    if(monitorBrightness!=null){monitorBrightness.Dispose();monitorBrightness=null;}
+                    foreach(var old in retiredBrightness)old.Dispose();
+                    retiredBrightness.Clear();
                 }else audio.Dispose();
             };
-            // Start the WMI search from the running dispatcher. Built before Application.Run, the
+            // Start the WMI + DDC/CI search from the running dispatcher. Built before Application.Run, the
             // panel has no synchronization context yet, so the await would resume off the UI thread.
             if(light){SystemEvents.DisplaySettingsChanged+=DisplayChanged;panel.Dispatcher.BeginInvoke((Action)FindDisplays,DispatcherPriority.Loaded);}
             else ReadVolume(true);
@@ -171,7 +176,7 @@ namespace DesktopStudio.Panels
             slider.IsEnabled=mute.IsEnabled=false;readout.Text="—";
             panel.Note("Windows could not access the default playback device. "+error.GetBaseException().Message);
         }
-        BrightnessDisplay CurrentDisplay()
+        MonitorBrightness.Display CurrentDisplay()
         {
             return monitors!=null && displays.SelectedIndex>=0 && displays.SelectedIndex<monitors.Count ? monitors[displays.SelectedIndex]:null;
         }
@@ -179,23 +184,32 @@ namespace DesktopStudio.Panels
         {
             if(!closed && !panel.Dispatcher.HasShutdownStarted)panel.Dispatcher.BeginInvoke((Action)delegate{if(!closed)FindDisplays();});
         }
+        static bool SameDisplay(MonitorBrightness.Display a,MonitorBrightness.Display b)
+        {
+            if(a.Wmi!=null || b.Wmi!=null)return a.Wmi!=null && b.Wmi!=null && String.Equals(a.Wmi.Instance,b.Wmi.Instance,StringComparison.OrdinalIgnoreCase);
+            return String.Equals(a.Device,b.Device,StringComparison.OrdinalIgnoreCase) && a.Name==b.Name;
+        }
         async void FindDisplays()
         {
             int request=++discovery;var previous=CurrentDisplay();slider.IsEnabled=false;
             if(!compact)panel.Note("Reading displays…");
             try{
-                var found=await Task.Run((Func<List<BrightnessDisplay>>)IndicatorBrightness.Read);
-                if(closed || request!=discovery)return;
+                var found=await Task.Run((Func<MonitorBrightness>)MonitorBrightness.Read);
+                if(closed || request!=discovery){found.Dispose();return;}
+                var oldBrightness=monitorBrightness;
+                monitorBrightness=found;
+                if(oldBrightness!=null){if(writing)retiredBrightness.Add(oldBrightness);else oldBrightness.Dispose();}
                 changing=true;
                 try{
-                    monitors=found;displays.Items.Clear();
-                    for(int i=0;i<found.Count;i++)displays.Items.Add("Display "+(i+1));
-                    int selected=previous==null?0:found.FindIndex(item=>item.Instance==previous.Instance);
-                    if(found.Count>0)displays.SelectedIndex=Math.Max(0,selected);
-                    displays.Visibility=found.Count>1?Visibility.Visible:Visibility.Collapsed;
+                    monitors=found.Displays;displays.Items.Clear();
+                    var captions=ControlCenter.Captions(monitors);
+                    for(int i=0;i<monitors.Count;i++)displays.Items.Add(captions[i]);
+                    int selected=previous==null?0:monitors.FindIndex(item=>SameDisplay(item,previous));
+                    if(monitors.Count>0)displays.SelectedIndex=Math.Max(0,selected);
+                    displays.Visibility=monitors.Count>1?Visibility.Visible:Visibility.Collapsed;
                 }finally{changing=false;}
                 ShowDisplay();
-                if(found.Count>0 && brightnessEvents==null)ListenForBrightness();
+                if(monitors.Any(d=>d.Wmi!=null) && brightnessEvents==null)ListenForBrightness();
             }catch(Exception e){
                 if(closed || request!=discovery)return;
                 monitors=null;displays.Visibility=Visibility.Collapsed;ShowDisplay();
@@ -208,12 +222,12 @@ namespace DesktopStudio.Panels
             if(compact){
                 // The control center simply leaves out brightness on displays without Windows control.
                 meter.Visibility=slider.Visibility=current==null?Visibility.Collapsed:Visibility.Visible;
-                if(current!=null)SetValue(current.Value);
+                if(current!=null)SetValue(current.Percent);
                 panel.Note("");
                 return;
             }
             if(current==null){readout.Text="—";panel.Note("This display does not expose Windows brightness control. Use its on-screen controls or open Display settings.");}
-            else{SetValue(current.Value);panel.Note("");}
+            else{SetValue(current.Percent);panel.Note("");}
         }
         void ListenForBrightness()
         {
@@ -224,8 +238,8 @@ namespace DesktopStudio.Panels
                     if(closed || panel.Dispatcher.HasShutdownStarted)return;
                     panel.Dispatcher.BeginInvoke((Action)delegate{
                         if(closed || monitors==null || writing || brightnessQueue.Count!=0)return;
-                        var display=monitors.FirstOrDefault(d=>d.Instance.Equals(instance,StringComparison.OrdinalIgnoreCase));
-                        if(display!=null){display.Value=v;if(display==CurrentDisplay())SetValue(v);}
+                        var display=monitors.FirstOrDefault(d=>d.Wmi!=null && d.Wmi.Instance.Equals(instance,StringComparison.OrdinalIgnoreCase));
+                        if(display!=null){display.Wmi.Value=v;display.Percent=v;if(display==CurrentDisplay())SetValue(v);}
                     });
                 };
                 brightnessEvents.Start();
@@ -240,13 +254,20 @@ namespace DesktopStudio.Panels
                     var pending=brightnessQueue.First();var target=pending.Key;int v=pending.Value;
                     brightnessQueue.Remove(target);
                     try{
-                        await Task.Run(()=>IndicatorBrightness.Set(target,v));target.Value=v;
+                        var owner=monitorBrightness;
+                        string problem=await Task.Run(()=>owner!=null?owner.Write(target,v):null);
+                        if(problem!=null)throw new InvalidOperationException(problem);
                         if(!closed && target==CurrentDisplay() && !brightnessQueue.ContainsKey(target)){SetValue(v);panel.Note("");}
                     }catch(Exception e){
-                        if(!closed && target==CurrentDisplay() && !brightnessQueue.ContainsKey(target)){SetValue(target.Value);panel.Note("Could not set brightness. "+e.GetBaseException().Message);}
+                        if(!closed && target==CurrentDisplay() && !brightnessQueue.ContainsKey(target)){SetValue(target.Percent);panel.Note("Could not set brightness. "+e.GetBaseException().Message);}
                     }
                 }
-            }finally{writing=false;if(closeAfterWrite && !closed)panel.Close();}
+            }finally{
+                writing=false;
+                foreach(var old in retiredBrightness)old.Dispose();
+                retiredBrightness.Clear();
+                if(closeAfterWrite && !closed)panel.Close();
+            }
         }
     }
 }

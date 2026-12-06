@@ -143,8 +143,12 @@ public:
 
 quintptr monitorOf(QScreen* screen) {
 	if (screen == nullptr) return 0;
-	if (auto* ws = screen->nativeInterface<QNativeInterface::QWindowsScreen>()) return reinterpret_cast<quintptr>(ws->handle());
-	auto c = screen->geometry().center() * screen->devicePixelRatio();
+	if (auto* ws = screen->nativeInterface<QNativeInterface::QWindowsScreen>()) {
+		if (auto* mon = ws->handle()) return reinterpret_cast<quintptr>(mon);
+	}
+	const auto g = screen->geometry();
+	const qreal dpr = screen->devicePixelRatio();
+	const QPoint c = g.topLeft() + QPoint(qRound(g.width() * dpr / 2.0), qRound(g.height() * dpr / 2.0));
 	return reinterpret_cast<quintptr>(MonitorFromPoint(POINT {c.x(), c.y()}, MONITOR_DEFAULTTONEAREST));
 }
 

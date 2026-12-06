@@ -167,11 +167,11 @@ namespace DesktopStudio
                 restoring = true;
                 try {
                     if(!window.IsVisible) window.Show();
-                    // The display it was on may have been unplugged while the editor sat in the tray.
-                    if(restoreState == WindowState.Normal) EditorPlacement.KeepOnScreen(window);
                     window.WindowState = restoreState;
                     // WPF can retain the native HWND's minimized placement across Hide/Show.
                     ShowWindow(hwnd,restoreState == WindowState.Maximized ? 3 : 1);
+                    // The display it was on may have been unplugged while the editor sat in the tray.
+                    EditorPlacement.KeepOnScreen(window);
                 } finally { restoring = false; }
             }
             window.Activate();

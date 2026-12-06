@@ -1304,14 +1304,30 @@ private:
 			if (fn == "focus") {
 				if (opts.contains("direction")) return makeDspValue("movefocus", opts.value("direction").toString());
 				if (opts.contains("workspace")) return makeDspValue("workspace", opts.value("workspace").toString());
+				if (opts.contains("monitor")) return makeDspValue("focusmonitor", opts.value("monitor").toString());
 				if (opts.contains("window")) return makeDspValue("focuswindow", opts.value("window").toString());
+			}
+			if (fn == "focusmonitor") {
+				return makeDspValue("focusmonitor", single.isEmpty() ? opts.value("monitor").toString() : single);
 			}
 			if (fn == "window.move") {
 				if (opts.contains("direction")) return makeDspValue("movewindow", opts.value("direction").toString());
+				if (opts.contains("monitor")) {
+					const auto mon = opts.value("monitor").toString().trimmed();
+					return makeDspValue("movewindow", mon.startsWith("mon:", Qt::CaseInsensitive) ? mon : "mon:" + mon);
+				}
 				if (opts.contains("workspace")) {
 					const bool follow = opts.value("follow", true).toBool();
 					return makeDspValue(follow ? "movetoworkspace" : "movetoworkspacesilent", opts.value("workspace").toString());
 				}
+			}
+			if (fn == "movecurrentworkspacetomonitor" || fn == "workspace.move") {
+				return makeDspValue("movecurrentworkspacetomonitor", single.isEmpty() ? opts.value("monitor").toString() : single);
+			}
+			if (fn == "swapactiveworkspaces") {
+				QString arg = single;
+				if (arg.isEmpty()) arg = (opts.value("m1").toString() + " " + opts.value("m2").toString()).trimmed();
+				return makeDspValue("swapactiveworkspaces", arg);
 			}
 			if (fn == "window.swap" && opts.contains("direction")) return makeDspValue("swapwindow", opts.value("direction").toString());
 			if (fn == "window.close" || fn == "window.kill") return makeDspValue("killactive", opts.value("window").toString());
@@ -1780,7 +1796,8 @@ void applyWorkspaceRule(const QString& ws, const QString& gapsOut, TilingConfig&
 
 void applyParsedBinds(const QList<HyprBind>& binds, TilingConfig& cfg) {
 	static const QSet<QString> wmDispatchers {
-	    "movefocus", "movewindow", "swapwindow", "workspace", "movetoworkspace", "movetoworkspacesilent",
+	    "movefocus", "movewindow", "swapwindow", "focusmonitor", "movecurrentworkspacetomonitor", "swapactiveworkspaces",
+	    "workspace", "movetoworkspace", "movetoworkspacesilent",
 	    "killactive", "closewindow", "killwindow", "focuswindow", "togglefloating", "setfloating", "settiled",
 	    "fullscreen", "fullscreenstate", "pseudo", "togglesplit", "swapsplit", "splitratio", "layoutmsg",
 	    "resizeactive", "moveactive", "centerwindow"

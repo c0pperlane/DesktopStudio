@@ -112,6 +112,7 @@ namespace DesktopStudio
 
             if(current==null){
                 overviewHost.Children.Add(QmlEmptyOverviewCard(accent));
+                overviewHost.Children.Add(QmlConnectedDisplaysCard());
                 return;
             }
 
@@ -120,6 +121,7 @@ namespace DesktopStudio
             bool preview=QmlShells.PreviewRunning(current);
             overviewHost.Children.Add(QmlHeroOverviewCard(current,status,preview,host,accent));
             overviewHost.Children.Add(QmlStatusAndDiagnosticsCard(current,status,preview,host));
+            overviewHost.Children.Add(QmlConnectedDisplaysCard());
             overviewHost.Children.Add(QmlLiveLogCard(current));
         }
 
@@ -494,6 +496,46 @@ namespace DesktopStudio
             return card;
         }
 
+        Border QmlConnectedDisplaysCard()
+        {
+            bool contrast=SystemParameters.HighContrast;
+            var card=QmlSurfaceCard();
+            var stack=new StackPanel();
+            stack.Children.Add(Text("Connected Displays",15,true));
+            var intro=Text("Quickshell.screens and Hyprland monitor rules resolve connected displays in this order.",12,false);
+            if(!contrast)intro.Foreground=Brush("#B8B8B8");
+            intro.TextWrapping=TextWrapping.Wrap;intro.TextTrimming=TextTrimming.None;intro.Margin=new Thickness(0,4,0,8);
+            stack.Children.Add(intro);
+            if(monitors==null || monitors.Length==0){
+                var none=Text("No connected displays detected.",12,false);
+                if(!contrast)none.Foreground=Brush("#B0B0B0");
+                stack.Children.Add(none);
+            }else{
+                for(int i=0;i<monitors.Length;i++){
+                    var s=monitors[i];
+                    double scale=i<displaySizes.Count?displaySizes[i].Item4:1.0;
+                    int pct=(int)Math.Round(scale*100);
+                    string alias="Display "+(i+1);
+                    var row=new DockPanel{Margin=new Thickness(0,3,0,3)};
+                    if(s.Primary){
+                        var pill=QmlPillBadge("Primary","#213522","#4E9F45","#DFF6DC");
+                        pill.Margin=new Thickness(8,0,0,0);
+                        DockPanel.SetDock(pill,Dock.Right);
+                        row.Children.Add(pill);
+                    }
+                    var left=new StackPanel();
+                    var head=Text(alias+(String.IsNullOrEmpty(s.DeviceName)?"":" · "+s.DeviceName),12.5,true);
+                    var info=Text(s.Bounds.Width+"×"+s.Bounds.Height+" · "+pct+"% DPI ("+scale.ToString("0.##",System.Globalization.CultureInfo.InvariantCulture)+"×)",11.5,false);
+                    if(!contrast)info.Foreground=Brush("#BDBDBD");
+                    left.Children.Add(head);left.Children.Add(info);
+                    row.Children.Add(left);
+                    stack.Children.Add(row);
+                }
+            }
+            card.Child=stack;
+            return card;
+        }
+
         Border QmlLiveLogCard(QmlShell current)
         {
             var card=QmlSurfaceCard();
@@ -751,7 +793,7 @@ namespace DesktopStudio
         {
             if(qmlAsk!=null)return qmlAsk(title);
             if(test)return false;
-            return MessageBox.Show(window,text,title,MessageBoxButton.YesNo,MessageBoxImage.Warning,MessageBoxResult.No)==MessageBoxResult.Yes;
+            return MessageBox.Show(ActiveWindow,text,title,MessageBoxButton.YesNo,MessageBoxImage.Warning,MessageBoxResult.No)==MessageBoxResult.Yes;
         }
 
         // The security notice, asked once per shell before it first runs.
@@ -803,7 +845,7 @@ namespace DesktopStudio
         void QmlImportZip()
         {
             var dialog=new OpenFileDialog{Filter="Zip archive (*.zip)|*.zip",Title="Import a QML dotfile archive"};
-            if(dialog.ShowDialog(window)!=true)return;
+            if(dialog.ShowDialog(ActiveWindow)!=true)return;
             string zip=dialog.FileName;
             QmlImport(()=>QmlShells.ZipCandidates(zip),sub=>QmlShells.ImportZip(zip,sub));
         }
@@ -812,8 +854,12 @@ namespace DesktopStudio
         {
             string folder;
             using(var dialog=new Forms.FolderBrowserDialog{Description="Choose the folder with shell.qml (or a dotfiles repo folder containing .config/quickshell)",ShowNewFolderButton=false}){
-                if(dialog.ShowDialog()!=Forms.DialogResult.OK)return;
-                folder=dialog.SelectedPath;
+                var owner=new Forms.NativeWindow();
+                owner.AssignHandle(ActiveWindowHandle);
+                try{
+                    if(dialog.ShowDialog(owner)!=Forms.DialogResult.OK)return;
+                    folder=dialog.SelectedPath;
+                }finally{owner.ReleaseHandle();}
             }
             QmlImport(()=>QmlShells.FolderCandidates(folder),sub=>QmlShells.ImportFolder(folder,sub));
         }
@@ -866,7 +912,7 @@ namespace DesktopStudio
             body.Children.Add(Text("Starter template",12,true));
             body.Children.Add(list);
             body.Children.Add(buttons);
-            var dialog=new Window{Title="New custom QML shell",Content=body,Width=500,SizeToContent=SizeToContent.Height,Owner=window,
+            var dialog=new Window{Title="New custom QML shell",Content=body,Width=500,SizeToContent=SizeToContent.Height,Owner=ActiveWindow,
                 WindowStartupLocation=WindowStartupLocation.CenterOwner,ResizeMode=ResizeMode.NoResize,ShowInTaskbar=false,
                 Background=window.Background,Foreground=window.Foreground,FontFamily=window.FontFamily,FontSize=window.FontSize};
             dialog.Resources.MergedDictionaries.Add(window.Resources);
@@ -905,7 +951,7 @@ namespace DesktopStudio
             prompt.TextWrapping=TextWrapping.Wrap;prompt.TextTrimming=TextTrimming.None;
             var body=new StackPanel{Margin=new Thickness(16)};
             body.Children.Add(prompt);body.Children.Add(list);body.Children.Add(buttons);
-            var dialog=new Window{Title="Choose a shell",Content=body,Width=520,SizeToContent=SizeToContent.Height,Owner=window,
+            var dialog=new Window{Title="Choose a shell",Content=body,Width=520,SizeToContent=SizeToContent.Height,Owner=ActiveWindow,
                 WindowStartupLocation=WindowStartupLocation.CenterOwner,ResizeMode=ResizeMode.NoResize,ShowInTaskbar=false,
                 Background=window.Background,Foreground=window.Foreground,FontFamily=window.FontFamily,FontSize=window.FontSize};
             dialog.Resources.MergedDictionaries.Add(window.Resources);

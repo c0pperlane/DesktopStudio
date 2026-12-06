@@ -38,9 +38,17 @@ class WallpaperProcess
         if(paper.get("kind").str()!="video" || paper.get("path").str().empty())return {};
         return json::dump(paper);
     }
+    static std::string displayTopologySignature(){
+        std::string s;
+        for(const auto &d:monitors){
+            s+=utf8(d.name)+"@"+std::to_string(d.monitor.left)+","+std::to_string(d.monitor.top)+","+
+               std::to_string(d.monitor.right)+","+std::to_string(d.monitor.bottom)+"/"+std::to_string(d.dpi)+";";
+        }
+        return s;
+    }
     void sync(){
         const std::string sig=signature(current.doc);
-        const std::string config=(!harness && !preview && !ending && !locked && !screenOff && !sig.empty())?sig+"|"+compositor.effectiveGpuTag():std::string();
+        const std::string config=(!harness && !preview && !ending && !locked && !screenOff && !sig.empty())?sig+"|"+compositor.effectiveGpuTag()+"|"+displayTopologySignature():std::string();
         if(config!=desired){
             desired=config;failures=0;setTick(TimerWallpaperRetry,false,0);
             if(process && !stopping){stopping=true;SetEvent(stop);}

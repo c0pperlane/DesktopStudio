@@ -363,8 +363,8 @@ inline BOOL CALLBACK collectDisplay(HMONITOR m, HDC, LPRECT, LPARAM value)
             if(!display.primary && classname(owner)==L"Shell_SecondaryTrayWnd")tray=owner;
         }
     }
+    const bool autoHide=(SHAppBarMessage(ABM_GETSTATE,&bar)&ABS_AUTOHIDE)!=0;
     if(display.primary){
-        bool autoHide=(SHAppBarMessage(ABM_GETSTATE,&bar)&ABS_AUTOHIDE)!=0;
         if(SHAppBarMessage(ABM_GETTASKBARPOS,&bar) && bar.uEdge<=ABE_BOTTOM){
             display.nativeTaskbarEdge=bar.uEdge;
             display.nativeTaskbarPixels=nativeBarThickness(bar.rc,display.monitor,bar.uEdge);
@@ -381,6 +381,7 @@ inline BOOL CALLBACK collectDisplay(HMONITOR m, HDC, LPRECT, LPARAM value)
         if(display.nativeTaskbarEdge==UINT_MAX)display.nativeTaskbarEdge=nativeBarSide(rect,display.monitor);
         if(!display.nativeTaskbarPixels)
             display.nativeTaskbarPixels=nativeBarThickness(rect,display.monitor,display.nativeTaskbarEdge);
+        if(autoHide && display.nativeTaskbarEdge<=ABE_BOTTOM)display.autoHideEdges|=1u<<display.nativeTaskbarEdge;
         display.nativeTaskbarAutoHide=(display.autoHideEdges&(1u<<display.nativeTaskbarEdge))!=0;
         display.nativeTaskbarOwned=GetPropW(tray,NativeTaskbarOwnerProp)!=nullptr;
         if(display.nativeTaskbarOwned)display.autoHideEdges&=~(1u<<display.nativeTaskbarEdge);

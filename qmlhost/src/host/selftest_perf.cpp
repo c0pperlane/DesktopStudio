@@ -11,8 +11,25 @@
 #include <qjsondocument.h>
 #include <qjsonobject.h>
 #include <qprocess.h>
+#include <qrect.h>
+#include <qsize.h>
 
+#include "core/popupanchor.hpp"
+#include "gamemode.hpp"
 #include "perf.hpp"
+
+QRect computePopupRepositionGeometry(
+    const QRect& screenGeometry,
+    const QRect& anchorRectGeometry,
+    const QSize& windowSize,
+    Edges::Flags anchorEdges,
+    Edges::Flags anchorGravity,
+    PopupAdjustment::Flags adjustment
+);
+
+namespace qmlhost::perf {
+int maxRefreshRate(const QList<int>& rates);
+} // namespace qmlhost::perf
 
 namespace qmlhost {
 
@@ -195,6 +212,95 @@ void perfSelfTest(const CheckFn& check, const QString& base) {
 	QString inputDetail;
 	bool inputOk = perf::noteUserInputCheck(&inputDetail);
 	check("frame cap: noteUserInput marks interactive input", inputOk, inputDetail);
+
+	// 9. Multi-monitor maxRefreshRate(): selects max active rate across displays and clamps >= 30.
+	{
+		const int mixed1 = perf::maxRefreshRate({60, 144});
+		const int mixed2 = perf::maxRefreshRate({240, 60, 120});
+		const int clampedLow = perf::maxRefreshRate({24});
+		const int ignoredLow = perf::maxRefreshRate({0, 1, -5, 48});
+		const int fallback = perf::maxRefreshRate({});
+		const bool hzOk = mixed1 == 144 && mixed2 == 240 && clampedLow == 30 && ignoredLow == 48 && fallback == 60;
+		check("multi-monitor: maxRefreshRate picks highest display Hz and clamps >= 30", hzOk,
+		      QString("mixed1=%1 mixed2=%2 clampedLow=%3 ignoredLow=%4 fallback=%5")
+		          .arg(mixed1)
+		          .arg(mixed2)
+		          .arg(clampedLow)
+		          .arg(ignoredLow)
+		          .arg(fallback));
+	}
+
+	// 10. PopupPositioner clamping on secondary / negative-origin monitors (no effectiveY < left bug,
+	//     exact right/bottom edge fit without 1px off-by-one, and >= 1 size clamp).
+	{
+		const QRect secMon(2560, 0, 1920, 1080);
+		// Popup at y=50 on Monitor 2 (left=2560 > y=50): ResizeY must NOT pull y to top=0 or inflate height.
+		const QRect secResize = computePopupRepositionGeometry(
+		    secMon,
+		    QRect(2600, 50, 40, 10),
+		    QSize(200, 120),
+		    Edges::Top | Edges::Left,
+		    Edges::Bottom | Edges::Right,
+		    PopupAdjustment::Resize
+		);
+		const bool secYOk = secResize == QRect(2600, 50, 200, 120);
+
+		// Exact fit at right/bottom edge on secondary monitor: Flip must NOT trigger off-by-one.
+		const QRect exactFit = computePopupRepositionGeometry(
+		    secMon,
+		    QRect(4280, 980, 10, 10),
+		    QSize(200, 100),
+		    Edges::Top | Edges::Left,
+		    Edges::Bottom | Edges::Right,
+		    PopupAdjustment::Flip | PopupAdjustment::Slide
+		);
+		const bool exactOk = exactFit == QRect(4280, 980, 200, 100);
+
+		// Negative-origin monitor (-1920, -200, 1920x1080): clamping top-left and bottom-right without overflow.
+		const QRect negMon(-1920, -200, 1920, 1080);
+		const QRect negSlide = computePopupRepositionGeometry(
+		    negMon,
+		    QRect(-1950, -250, 10, 10),
+		    QSize(300, 200),
+		    Edges::Top | Edges::Left,
+		    Edges::Bottom | Edges::Right,
+		    PopupAdjustment::Slide
+		);
+		const bool negSlideOk = negSlide == QRect(-1920, -200, 300, 200);
+
+		const QRect negOverflow = computePopupRepositionGeometry(
+		    negMon,
+		    QRect(-50, 830, 10, 10),
+		    QSize(300, 200),
+		    Edges::Top | Edges::Left,
+		    Edges::Bottom | Edges::Right,
+		    PopupAdjustment::Slide
+		);
+		const bool negOverflowOk = negOverflow == QRect(-300, 680, 300, 200);
+
+		// Off-screen Resize clamps resulting width/height to >= 1.
+		const QRect minClamp = computePopupRepositionGeometry(
+		    negMon,
+		    QRect(100, 1000, 10, 10),
+		    QSize(200, 150),
+		    Edges::Top | Edges::Left,
+		    Edges::Bottom | Edges::Right,
+		    PopupAdjustment::Resize
+		);
+		const bool minClampOk = minClamp.width() >= 1 && minClamp.height() >= 1;
+
+		const bool gamemodeNullOk = !gamemode::isMonitorFullscreen(nullptr);
+
+		check("multi-monitor: PopupPositioner clamps secondary & negative-origin coords cleanly",
+		      secYOk && exactOk && negSlideOk && negOverflowOk && minClampOk && gamemodeNullOk,
+		      QString("secY=%1 exact=%2 negSlide=%3 negOverflow=%4 minClamp=%5 gmNull=%6")
+		          .arg(secYOk)
+		          .arg(exactOk)
+		          .arg(negSlideOk)
+		          .arg(negOverflowOk)
+		          .arg(minClampOk)
+		          .arg(gamemodeNullOk));
+	}
 }
 
 } // namespace qmlhost

@@ -83,6 +83,23 @@ namespace DesktopStudio
             return session;
         }
 
+        void SwitchLiveMonitor(LiveSession current,int nextIndex,LiveMode liveMode)
+        {
+            if(live!=current || monitors==null || nextIndex<0 || nextIndex>=monitors.Length)return;
+            bool reopenInspector=current.InspectorOpen,reopenLibrary=current.LibraryOpen;
+            current.Close(false);
+            liveToolbarAt=null;
+            var displays=Get<ComboBox>("Displays");
+            if(displays!=null && nextIndex<displays.Items.Count && displays.SelectedIndex!=nextIndex){
+                bool was=building;building=true;
+                try{displays.SelectedIndex=nextIndex;}finally{building=was;}
+                RefreshPreviewTaskCount();
+            }
+            var next=StartLive(liveMode,monitors[nextIndex]);
+            if(reopenLibrary)next.EnsureLibraryOpen();
+            else if(reopenInspector)next.OpenInspector(false);
+        }
+
         // The overlay closed: the thumbnail becomes the preview again.
         void LiveEnded(LiveSession session,bool activate)
         {
@@ -136,7 +153,7 @@ namespace DesktopStudio
             MediaElement video;
             bool videoPlaying;
             readonly System.Drawing.Rectangle pixels;
-            internal readonly double Scale;
+            internal readonly double Scale,ScaleY;
             internal readonly Size Size;
             readonly string displayName;
             readonly string accent;
@@ -144,7 +161,7 @@ namespace DesktopStudio
             BitmapSource capture;
             bool shader;
             readonly DispatcherTimer watch,toastTimer;
-            bool closing,ended,awaiting,userClosed;
+            bool closing,ended,awaiting,userClosed,switchQueued;
             int blankChecks;
             Border toolbar,toast,libraryPanel,inspectorPanel;
             TextBlock toastText,inspectorTitle;
@@ -172,6 +189,7 @@ namespace DesktopStudio
                 Size=new Size(area.Width,area.Height);
                 pixels=screen!=null?screen.Bounds:new System.Drawing.Rectangle(0,0,
                     Math.Max(1,(int)Math.Round(Size.Width*Scale)),Math.Max(1,(int)Math.Round(Size.Height*Scale)));
+                ScaleY=screen!=null && area.Height>0?pixels.Height/area.Height:Scale;
                 displayName="Display "+(ed.MonitorIndex+1);
                 var theme=Format.EffectiveTheme(ed.layout,null);
                 accent=Format.S(theme,"accent","#CECECE");
@@ -247,9 +265,10 @@ namespace DesktopStudio
 
             void BuildWindow()
             {
+                double primaryX,primaryY;EditorPlacement.PrimaryScale(out primaryX,out primaryY);
                 Window=new Window{Title="Desktop Studio live edit",WindowStyle=WindowStyle.None,ResizeMode=ResizeMode.NoResize,ShowInTaskbar=false,
                     Topmost=true,Background=Brushes.Black,WindowStartupLocation=WindowStartupLocation.Manual,UseLayoutRounding=true,
-                    Left=pixels.Left/Scale,Top=pixels.Top/Scale,Width=Size.Width,Height=Size.Height,Content=root,
+                    Left=pixels.Left/primaryX,Top=pixels.Top/primaryY,Width=Size.Width,Height=Size.Height,Content=root,
                     FontFamily=ed.window.FontFamily,FontSize=ed.window.FontSize,Foreground=ed.window.Foreground};
                 AutomationProperties.SetName(Window,"Live edit, "+displayName);
                 if(mode==LiveMode.Shown && ed.window.IsVisible)Window.Owner=ed.window;
@@ -260,7 +279,15 @@ namespace DesktopStudio
                     Place();
                 };
                 // Moving onto a display with another scale: put the window back on its exact pixels.
-                Window.DpiChanged+=delegate{Window.Dispatcher.BeginInvoke((Action)Place,DispatcherPriority.Send);};
+                Window.DpiChanged+=(sender,e)=>{
+                    if(Window==null)return;
+                    double sx=e.NewDpi.DpiScaleX>0?e.NewDpi.DpiScaleX:Scale;
+                    double sy=e.NewDpi.DpiScaleY>0?e.NewDpi.DpiScaleY:ScaleY;
+                    Window.Width=pixels.Width/sx;
+                    Window.Height=pixels.Height/sy;
+                    Place();
+                    Window.Dispatcher.BeginInvoke((Action)Place,DispatcherPriority.Send);
+                };
                 Window.Deactivated+=OnDeactivated;
                 Window.Activated+=delegate{awaiting=false;blankChecks=0;watch.Stop();if(!Window.Topmost)Window.Topmost=true;};
                 Window.Closed+=delegate{Cleanup();};
@@ -291,6 +318,7 @@ namespace DesktopStudio
                 };
                 SystemEvents.DisplaySettingsChanged+=DisplayChanged;
                 Window.Show();
+                Place();
                 Window.Activate();
                 Canvas.Focus();Keyboard.Focus(Canvas);
                 Say("Live edit is open on "+displayName+". Drag widgets to place them. Tab chooses a widget, arrow keys move it, Enter opens its settings, Esc closes.",true);
@@ -586,8 +614,25 @@ namespace DesktopStudio
                     Foreground=Palette.Get("#A8A8A8"),Cursor=Cursors.SizeAll,ToolTip="Drag to move the toolbar",Background=Brushes.Transparent,Padding=new Thickness(2,8,2,8)};
                 row.Children.Add(grip);
                 var title=new TextBlock{Text="Live edit",FontWeight=FontWeights.SemiBold,FontSize=13,Margin=new Thickness(0,0,4,0),VerticalAlignment=VerticalAlignment.Center};
-                var place=new TextBlock{Text=displayName,FontSize=12,Foreground=Palette.Get("#B4B4B4"),Margin=new Thickness(4,1,6,0),VerticalAlignment=VerticalAlignment.Center};
-                row.Children.Add(title);row.Children.Add(place);
+                row.Children.Add(title);
+                int connectedCount=ed.monitors!=null?ed.monitors.Length:0;
+                if(connectedCount>=2){
+                    var switcher=new ComboBox{FontSize=12,Margin=new Thickness(4,0,6,0),Padding=new Thickness(8,3,8,3),
+                        VerticalAlignment=VerticalAlignment.Center,ToolTip="Switch display in live edit"};
+                    AutomationProperties.SetName(switcher,"Switch display");
+                    for(int i=0;i<connectedCount;i++)
+                        switcher.Items.Add("Display "+(i+1)+(i==0?" · Primary":""));
+                    switcher.SelectedIndex=Math.Max(0,Math.Min(connectedCount-1,ed.MonitorIndex));
+                    switcher.SelectionChanged+=delegate{
+                        int next=switcher.SelectedIndex;
+                        if(closing || ended || next<0 || next>=connectedCount || next==ed.MonitorIndex)return;
+                        RequestSwitchMonitor(next);
+                    };
+                    row.Children.Add(switcher);
+                }else{
+                    var place=new TextBlock{Text=displayName,FontSize=12,Foreground=Palette.Get("#B4B4B4"),Margin=new Thickness(4,1,6,0),VerticalAlignment=VerticalAlignment.Center};
+                    row.Children.Add(place);
+                }
                 row.Children.Add(Divider());
                 addButton=ToolButton("","Add widget","Add widget","Add a widget from the library (Ctrl+Shift+F)",()=>ToggleLibrary(true),true);
                 row.Children.Add(addButton);
@@ -677,6 +722,20 @@ namespace DesktopStudio
                 Say(ed.liveGrid?"Grid on.":"Grid off.",false);
             }
 
+            internal void RequestSwitchMonitor(int nextIndex)
+            {
+                if(closing || ended || switchQueued || ed.monitors==null || nextIndex<0 || nextIndex>=ed.monitors.Length || nextIndex==ed.MonitorIndex)return;
+                switchQueued=true;
+                Canvas.Dispatcher.BeginInvoke((Action)delegate{
+                    switchQueued=false;
+                    if(closing || ended)return;
+                    ed.SwitchLiveMonitor(this,nextIndex,mode);
+                });
+            }
+            internal void EnsureLibraryOpen()
+            {
+                if(!LibraryOpen)ToggleLibrary(false);
+            }
             // ------------------------------------------------------------ Widget library
             void ToggleLibrary(bool focusSearch)
             {

@@ -437,10 +437,17 @@ void ProxyWindowBase::setScreen(QuickshellScreenInfo* screen) {
 	}
 }
 
-void ProxyWindowBase::onScreenDestroyed() { this->mScreen = nullptr; }
+void ProxyWindowBase::onScreenDestroyed() {
+	if (this->mScreen == nullptr) return;
+	this->mScreen = nullptr;
+	emit this->screenChanged();
+}
 
 QScreen* ProxyWindowBase::qscreen() const {
-	if (this->window) return this->window->screen();
+	if (this->window) {
+		auto* ws = this->window->screen();
+		if (ws && QGuiApplication::screens().contains(ws)) return ws;
+	}
 	if (this->mScreen) return this->mScreen;
 	return QGuiApplication::primaryScreen();
 }

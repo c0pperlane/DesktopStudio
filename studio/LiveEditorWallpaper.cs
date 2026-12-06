@@ -44,25 +44,43 @@ namespace DesktopStudio
         {
             var result = new LiveWallpaper();
             Color background = Color.FromRgb(0, 0, 0);
+            IDesktopWallpaper paper = null;
             try
             {
-                var paper = (IDesktopWallpaper)new DesktopWallpaperClass();
+                paper = (IDesktopWallpaper)new DesktopWallpaperClass();
                 uint count = paper.GetMonitorDevicePathCount();
                 for (uint i = 0; i < count; i++)
                 {
-                    string id = paper.GetMonitorDevicePathAt(i);
-                    var r = paper.GetMonitorRECT(id);
-                    if (r.Left != monitorPixels.Left || r.Top != monitorPixels.Top) continue;
-                    result.ImagePath = paper.GetWallpaper(id) ?? "";
-                    break;
+                    try
+                    {
+                        string id = paper.GetMonitorDevicePathAt(i);
+                        if (String.IsNullOrEmpty(id)) continue;
+                        var r = paper.GetMonitorRECT(id);
+                        if (r.Left != monitorPixels.Left || r.Top != monitorPixels.Top ||
+                            (r.Right - r.Left) != monitorPixels.Width || (r.Bottom - r.Top) != monitorPixels.Height) continue;
+                        result.ImagePath = paper.GetWallpaper(id) ?? "";
+                        break;
+                    }
+                    catch (Exception) { }
                 }
-                int position = paper.GetPosition();
-                if (position >= 0 && position < Positions.Length) result.Fit = Positions[position];
-                uint bgr = paper.GetBackgroundColor();
-                background = Color.FromRgb((byte)(bgr & 0xFF), (byte)((bgr >> 8) & 0xFF), (byte)((bgr >> 16) & 0xFF));
-                Marshal.ReleaseComObject(paper);
+                try
+                {
+                    int position = paper.GetPosition();
+                    if (position >= 0 && position < Positions.Length) result.Fit = Positions[position];
+                }
+                catch (Exception) { }
+                try
+                {
+                    uint bgr = paper.GetBackgroundColor();
+                    background = Color.FromRgb((byte)(bgr & 0xFF), (byte)((bgr >> 8) & 0xFF), (byte)((bgr >> 16) & 0xFF));
+                }
+                catch (Exception) { }
             }
             catch (Exception) { }
+            finally
+            {
+                if (paper != null) try { Marshal.ReleaseComObject(paper); } catch (Exception) { }
+            }
             if (!File.Exists(result.ImagePath))
             {
                 var text = new System.Text.StringBuilder(1024);

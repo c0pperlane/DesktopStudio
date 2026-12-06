@@ -17,6 +17,7 @@
 #include <qquickwindow.h>
 #include <qscreen.h>
 #include <qwindow.h>
+#include <QtGui/qscreen_platform.h>
 
 #include "stubhost.hpp"
 
@@ -269,8 +270,15 @@ void SessionLockHost::applyExclusion(QWindow* w) {
 	qCInfo(logLock) << "WlSessionLock: WDA_EXCLUDEFROMCAPTURE failed" << GetLastError() << "- snapshotting the screen first";
 	HMONITOR mon = nullptr;
 	if (auto* scr = w->screen()) {
-		auto c = scr->geometry().center() * scr->devicePixelRatio();
-		mon = MonitorFromPoint(POINT {c.x(), c.y()}, MONITOR_DEFAULTTONEAREST);
+		if (auto* ws = scr->nativeInterface<QNativeInterface::QWindowsScreen>()) {
+			mon = ws->handle();
+		}
+		if (mon == nullptr) {
+			const auto g = scr->geometry();
+			const qreal dpr = scr->devicePixelRatio();
+			const QPoint c = g.topLeft() + QPoint(qRound(g.width() * dpr / 2.0), qRound(g.height() * dpr / 2.0));
+			mon = MonitorFromPoint(POINT {c.x(), c.y()}, MONITOR_DEFAULTTONEAREST);
+		}
 	}
 	if (mon) {
 		auto img = snapshotMonitor(mon);
@@ -426,7 +434,9 @@ void SessionLockHost::reassert() {
 		if (havePt && MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST) == MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST)) focusTarget = hwnd;
 	}
 	if (focusTarget == nullptr) focusTarget = first;
-	if (gOwner.load() == 0 || !IsWindow(reinterpret_cast<HWND>(gOwner.load()))) gOwner = reinterpret_cast<quintptr>(first);
+	if (focusTarget != nullptr && (gPause.load() == 0 || gOwner.load() == 0 || !IsWindow(reinterpret_cast<HWND>(gOwner.load())))) {
+		gOwner = reinterpret_cast<quintptr>(focusTarget);
+	}
 	if (focusTarget == nullptr || gPause.load() > 0) return;
 	auto* fg = GetForegroundWindow();
 	if (exemptForeground(fg)) return;

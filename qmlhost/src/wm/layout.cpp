@@ -400,6 +400,21 @@ private:
 			else if (w > h * 1.2) n->splitTop = false;
 			if (p.preserveSplit) n->locked = true;
 		}
+		if (!p.minBoxes.isEmpty()) {
+			// Wide-minimum Electron apps (e.g. Discord 940 DIP = 1410 px @ 150% DPI): flip to a
+			// vertical stack when side-by-side cannot fit width-wise but stacked fits height-wise
+			// (and symmetrically back to side-by-side when stacked overflows height).
+			auto ma = minOf(n->a.get(), p), mb = minOf(n->b.get(), p);
+			if (ma.width() + mb.width() > box.width() && ma.height() + mb.height() <= box.height() &&
+			    std::max(ma.width(), mb.width()) <= box.width())
+			{
+				n->splitTop = true;
+			} else if (ma.height() + mb.height() > box.height() && ma.width() + mb.width() <= box.width() &&
+			           std::max(ma.height(), mb.height()) <= box.height())
+			{
+				n->splitTop = false;
+			}
+		}
 		QRect ra, rb;
 		int span = n->splitTop ? box.height() : box.width();
 		int first = static_cast<int>(std::lround(span * n->ratio / 2.0));
@@ -913,38 +928,88 @@ void TilingEngine::addWindow(WinId w, const WsKey& key, bool floating, const QRe
 	}
 }
 
+void TilingEngine::pruneSpaceIfEmpty(const WsKey& key) {
+	auto it = this->spaces.find(key);
+	if (it == this->spaces.end()) return;
+	if (!it->layout->windows().isEmpty() || !it->floatingOrder.isEmpty()) return;
+	for (auto pk = this->parked.cbegin(); pk != this->parked.cend(); ++pk) {
+		if (pk->key == key) return;
+	}
+	this->spaces.erase(it);
+}
+
+void TilingEngine::pruneEmptySpaces() {
+	for (auto it = this->spaces.begin(); it != this->spaces.end();) {
+		bool used = !it->layout->windows().isEmpty() || !it->floatingOrder.isEmpty();
+		if (!used) {
+			for (auto pk = this->parked.cbegin(); pk != this->parked.cend(); ++pk) {
+				if (pk->key == it.key()) {
+					used = true;
+					break;
+				}
+			}
+		}
+		if (!used) it = this->spaces.erase(it);
+		else ++it;
+	}
+}
+
+void TilingEngine::pruneMissingMonitors(const QSet<QString>& activeMonitors) {
+	if (activeMonitors.isEmpty()) return;
+	for (auto it = this->parked.begin(); it != this->parked.end();) {
+		if (!activeMonitors.contains(it->key.monitor)) {
+			if (auto sp = this->spaces.find(it->key); sp != this->spaces.end()) {
+				sp->layout->remove(it.key());
+			}
+			it = this->parked.erase(it);
+		} else {
+			++it;
+		}
+	}
+	this->pruneEmptySpaces();
+}
+
 void TilingEngine::parkWindow(WinId w) {
 	auto it = this->states.find(w);
 	if (it == this->states.end()) return;
-	auto& space = this->ws(it->key);
+	auto key = it->key;
+	auto& space = this->ws(key);
 	bool kept = !it->floating && space.layout->park(w);
 	if (!kept) space.layout->remove(w);
 	space.floatingOrder.removeOne(w);
-	if (kept) this->parked.insert(w, Parked {it->key, it->minSize});
+	if (kept) this->parked.insert(w, Parked {key, it->minSize});
 	this->states.erase(it);
 	this->creation.removeOne(w);
+	if (!kept) this->pruneSpaceIfEmpty(key);
 }
 
 void TilingEngine::removeWindow(WinId w) {
 	if (this->parked.contains(w)) {
 		auto pk = this->parked.take(w);
-		this->ws(pk.key).layout->remove(w);
+		if (auto sp = this->spaces.find(pk.key); sp != this->spaces.end()) {
+			sp->layout->remove(w);
+			this->pruneSpaceIfEmpty(pk.key);
+		}
 	}
 	auto it = this->states.find(w);
 	if (it == this->states.end()) return;
-	auto& space = this->ws(it->key);
+	auto key = it->key;
+	auto& space = this->ws(key);
 	space.layout->remove(w);
 	space.floatingOrder.removeOne(w);
 	this->states.erase(it);
 	this->creation.removeOne(w);
+	this->pruneSpaceIfEmpty(key);
 }
 
 void TilingEngine::moveWindow(WinId w, const WsKey& key, WinId focused) {
 	auto it = this->states.find(w);
 	if (it == this->states.end() || it->key == key) return;
-	auto& from = this->ws(it->key);
+	auto oldKey = it->key;
+	auto& from = this->ws(oldKey);
 	from.layout->remove(w);
 	from.floatingOrder.removeOne(w);
+	if (oldKey.monitor != key.monitor) it->minSize = QSize();
 	it->key = key;
 	it->fullscreen = -1;
 	auto& to = this->ws(key);
@@ -955,6 +1020,7 @@ void TilingEngine::moveWindow(WinId w, const WsKey& key, WinId focused) {
 		if (!fs || fs->key != key || fs->floating || f == w) f = 0;
 		to.layout->add(w, f);
 	}
+	this->pruneSpaceIfEmpty(oldKey);
 }
 
 bool TilingEngine::setFloating(WinId w, bool floating, const QRect& rect, WinId focused) {
@@ -1110,6 +1176,10 @@ bool TilingEngine::swap(WinId a, WinId b) {
 	lb.replace(b, a);
 	this->states[a].key = kb;
 	this->states[b].key = ka;
+	if (ka.monitor != kb.monitor) {
+		this->states[a].minSize = QSize();
+		this->states[b].minSize = QSize();
+	}
 	return true;
 }
 
@@ -1118,12 +1188,15 @@ bool TilingEngine::insertAt(WinId w, WinId target, Dir side) {
 	const auto* st = this->window(target);
 	if (it == this->states.end() || !st || w == target || it->floating || st->floating) return false;
 	auto key = st->key;
-	if (it->key != key) {
-		auto& from = this->ws(it->key);
+	auto oldKey = it->key;
+	if (oldKey != key) {
+		auto& from = this->ws(oldKey);
 		from.layout->remove(w);
 		from.floatingOrder.removeOne(w);
+		if (oldKey.monitor != key.monitor) it->minSize = QSize();
 		it->key = key;
 		it->fullscreen = -1;
+		this->pruneSpaceIfEmpty(oldKey);
 	}
 	return this->ws(key).layout->insertAt(w, target, side);
 }

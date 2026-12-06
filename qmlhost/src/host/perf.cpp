@@ -68,6 +68,8 @@
 
 namespace qmlhost::perf {
 
+int maxRefreshRate(const QList<int>& rates);
+
 namespace {
 
 Q_LOGGING_CATEGORY(logPerf, "qmlhost.perf", QtInfoMsg);
@@ -702,10 +704,31 @@ int decorFps(int fps) {
 }
 
 int refreshRate() {
-	DEVMODEW dm {};
-	dm.dmSize = sizeof(dm);
-	if (EnumDisplaySettingsW(nullptr, ENUM_CURRENT_SETTINGS, &dm) && dm.dmDisplayFrequency > 1) return static_cast<int>(dm.dmDisplayFrequency);
-	return 60;
+	QList<int> rates;
+	EnumDisplayMonitors(
+	    nullptr,
+	    nullptr,
+	    [](HMONITOR mon, HDC, LPRECT, LPARAM lp) -> BOOL {
+		    MONITORINFOEXW mi {};
+		    mi.cbSize = sizeof(mi);
+		    if (!GetMonitorInfoW(mon, &mi)) return TRUE;
+		    DEVMODEW dm {};
+		    dm.dmSize = sizeof(dm);
+		    if (EnumDisplaySettingsW(mi.szDevice, ENUM_CURRENT_SETTINGS, &dm) && dm.dmDisplayFrequency > 1) {
+			    reinterpret_cast<QList<int>*>(lp)->append(static_cast<int>(dm.dmDisplayFrequency));
+		    }
+		    return TRUE;
+	    },
+	    reinterpret_cast<LPARAM>(&rates)
+	);
+	if (rates.isEmpty()) {
+		DEVMODEW dm {};
+		dm.dmSize = sizeof(dm);
+		if (EnumDisplaySettingsW(nullptr, ENUM_CURRENT_SETTINGS, &dm) && dm.dmDisplayFrequency > 1) {
+			rates.append(static_cast<int>(dm.dmDisplayFrequency));
+		}
+	}
+	return maxRefreshRate(rates);
 }
 
 int wantedFps(QString* why) {
@@ -1157,11 +1180,11 @@ void installStateWindow() {
 }
 
 bool suppressedImpl(const QWindow* w) {
-	if (gState.displayOff || gState.sessionLocked || gState.exclusiveFullscreen) return true;
+	if (gState.displayOff || gState.sessionLocked) return true;
 	if (w->handle() == nullptr) return false;
 	auto* hwnd = reinterpret_cast<HWND>(w->winId());
-	// Game mode (gamemode.hpp): a borderless full-screen app covers this window's monitor.
-	if (auto gm = gamemode::fullscreenMonitor(); gm != 0 && reinterpret_cast<unsigned long long>(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST)) == gm)
+	// Game mode (gamemode.hpp): a full-screen app (borderless or exclusive) covers this window's monitor.
+	if (gamemode::isMonitorFullscreen(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST)))
 		return true;
 	// The shell's lock covers every screen; only its own surfaces (excluded from capture) show.
 	if (sessionLockEngaged()) {
@@ -1176,6 +1199,19 @@ bool suppressedImpl(const QWindow* w) {
 } // namespace
 
 // ---------------------------------------------------------------------------- public
+
+int maxRefreshRate(const QList<int>& rates) {
+	int maxHz = 0;
+	bool found = false;
+	for (int hz: rates) {
+		if (hz <= 1) continue;
+		if (!found || hz > maxHz) {
+			maxHz = hz;
+			found = true;
+		}
+	}
+	return found ? qMax(30, maxHz) : 60;
+}
 
 QString selectAdapter(bool runMode) {
 	gGpuHandoffRequested.store(false);

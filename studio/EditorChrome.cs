@@ -23,6 +23,10 @@ namespace DesktopStudio
         [StructLayout(LayoutKind.Sequential)]struct MinMaxInfo{public int ReservedX,ReservedY,MaxSizeX,MaxSizeY,MaxPositionX,MaxPositionY,MinTrackX,MinTrackY,MaxTrackX,MaxTrackY;}
         [DllImport("user32.dll")]static extern IntPtr MonitorFromWindow(IntPtr hwnd,uint flags);
         [DllImport("user32.dll")]static extern bool GetMonitorInfo(IntPtr monitor,ref MonitorInfo info);
+        [DllImport("user32.dll")]static extern bool GetWindowRect(IntPtr hwnd,out NativeRect rect);
+        [DllImport("user32.dll")]static extern bool SetWindowPos(IntPtr hwnd,IntPtr after,int x,int y,int width,int height,uint flags);
+        [DllImport("user32.dll")]static extern bool IsZoomed(IntPtr hwnd);
+        [DllImport("user32.dll")]static extern bool IsIconic(IntPtr hwnd);
         // A frameless window maximizes over the whole monitor; keep it inside the work area so the
         // caption buttons are not hidden under the top bar and the bottom row not under the dock.
         static void FitMaximizedToWorkArea(IntPtr hwnd,IntPtr lp)
@@ -34,6 +38,13 @@ namespace DesktopStudio
             limits.MaxSizeX=info.Work.Right-info.Work.Left;limits.MaxSizeY=info.Work.Bottom-info.Work.Top;
             limits.MaxTrackX=Math.Max(limits.MaxTrackX,limits.MaxSizeX);limits.MaxTrackY=Math.Max(limits.MaxTrackY,limits.MaxSizeY);
             Marshal.StructureToPtr(limits,lp,false);
+        }
+        static void RefreshChrome(Window window)
+        {
+            var chrome=WindowChrome.GetWindowChrome(window);
+            if(chrome==null)return;
+            chrome.ResizeBorderThickness=SystemParameters.WindowResizeBorderThickness;
+            chrome.CaptionHeight=HeaderHeight(window);
         }
         // The caption is the app header itself (Studio.xaml "Header"): brand, views, actions and the
         // MinimizeBtn / MaximizeBtn / CloseBtn buttons share one row, and its empty space drags the window.
@@ -79,6 +90,21 @@ namespace DesktopStudio
                 maximize.Content=full?"\uE923":"\uE922";
                 AutomationProperties.SetName(maximize,full?"Restore":"Maximize");
             };
+            bool refitting=false;
+            Action<IntPtr> refitMaximized=hwnd=>{
+                if(refitting || hwnd==IntPtr.Zero || !IsZoomed(hwnd) || IsIconic(hwnd))return;
+                var info=new MonitorInfo();info.Size=Marshal.SizeOf(typeof(MonitorInfo));
+                if(!GetMonitorInfo(MonitorFromWindow(hwnd,2),ref info))return;
+                NativeRect current;
+                if(!GetWindowRect(hwnd,out current))return;
+                if(current.Left==info.Work.Left && current.Top==info.Work.Top &&
+                   current.Right==info.Work.Right && current.Bottom==info.Work.Bottom)return;
+                refitting=true;
+                try{
+                    SetWindowPos(hwnd,IntPtr.Zero,info.Work.Left,info.Work.Top,
+                        Math.Max(1,info.Work.Right-info.Work.Left),Math.Max(1,info.Work.Bottom-info.Work.Top),0x0004|0x0010|0x0200);
+                }finally{refitting=false;}
+            };
             FrameProcedure hitTest=delegate(IntPtr hwnd,uint msg,IntPtr wp,IntPtr lp,UIntPtr id,UIntPtr data){
                 // Check the maximize target before WPF's WindowChrome classifies caption buttons as HTCLIENT.
                 if(msg==0x84){
@@ -95,6 +121,18 @@ namespace DesktopStudio
                     FitMaximizedToWorkArea(hwnd,lp);
                     return result;
                 }
+                if(msg==0x02E0){ // WM_DPICHANGED
+                    var result=DefSubclassProc(hwnd,msg,wp,lp);
+                    RefreshChrome(window);
+                    refitMaximized(hwnd);
+                    window.Dispatcher.BeginInvoke((Action)delegate{RefreshChrome(window);refitMaximized(hwnd);},System.Windows.Threading.DispatcherPriority.Send);
+                    return result;
+                }
+                if(msg==0x0047){ // WM_WINDOWPOSCHANGED
+                    var result=DefSubclassProc(hwnd,msg,wp,lp);
+                    refitMaximized(hwnd);
+                    return result;
+                }
                 if((msg==0xA1 || msg==0xA3) && wp.ToInt64()==9)return IntPtr.Zero;
                 if(msg==0xA2 && wp.ToInt64()==9){
                     if(window.WindowState==WindowState.Maximized)SystemCommands.RestoreWindow(window);
@@ -103,6 +141,7 @@ namespace DesktopStudio
                 }
                 return DefSubclassProc(hwnd,msg,wp,lp);
             };
+            window.DpiChanged+=delegate{RefreshChrome(window);};
             IntPtr handle=IntPtr.Zero;
             window.SourceInitialized+=delegate{handle=new WindowInteropHelper(window).Handle;SetWindowSubclass(handle,hitTest,new UIntPtr(1),UIntPtr.Zero);};
             window.Closed+=delegate{if(handle!=IntPtr.Zero)RemoveWindowSubclass(handle,hitTest,new UIntPtr(1));};

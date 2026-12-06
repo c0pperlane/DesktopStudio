@@ -86,28 +86,31 @@ inline int lifecycleCrashRecordCheck(const std::wstring &folder)
 
 inline int lifecycleChecks()
 {
-    // Device-name pinning with a fallback to the display number after Windows renumbers displays.
+    // Device-name pinning: a widget pinned to a display name never collides onto another connected
+    // display holding its previous index when that display is disconnected.
     {
         Display a{nullptr, {0, 0, 1920, 1080}, {0, 0, 1920, 1040}, 96, L"\\\\.\\DISPLAY5", true};
         Display b{nullptr, {1920, 0, 3840, 1080}, {1920, 0, 3840, 1080}, 96, L"\\\\.\\DISPLAY6", false};
         std::vector<Display> screens{a, b};
         linkDisplays(screens);
-        Widget renamed;
-        renamed.monitor = 1;
-        renamed.monitorDevice = L"\\\\.\\DISPLAY2";
-        if (onDisplay(renamed, 0, screens[0]) || !onDisplay(renamed, 1, screens[1]))
+        Widget pinnedMissing;
+        pinnedMissing.monitor = 1;
+        pinnedMissing.monitorDevice = L"\\\\.\\DISPLAY2";
+        if (onDisplay(pinnedMissing, 0, screens[0]) || onDisplay(pinnedMissing, 1, screens[1]))
+            return 80;
+        Widget indexOnly;
+        indexOnly.monitor = 1;
+        if (onDisplay(indexOnly, 0, screens[0]) || !onDisplay(indexOnly, 1, screens[1]))
             return 80;
         Widget named;
         named.monitor = 0;
         named.monitorDevice = L"\\\\.\\display6"; // A connected name wins over the number.
         if (onDisplay(named, 0, screens[0]) || !onDisplay(named, 1, screens[1]))
             return 80;
-        Widget unplugged;
-        unplugged.monitor = 2;
-        unplugged.monitorDevice = L"\\\\.\\DISPLAY9";
-        if (onDisplay(unplugged, 0, screens[0]) || onDisplay(unplugged, 1, screens[1]))
-            return 80;
-        if (onDisplay(renamed, 1, b)) // Without the connected list only an exact name matches.
+        Widget allMons;
+        allMons.monitor = 0;
+        allMons.allMonitors = true;
+        if (!onDisplay(allMons, 0, screens[0]) || !onDisplay(allMons, 1, screens[1]))
             return 80;
     }
     // While a screen reader runs, Explorer's taskbar is never hidden.

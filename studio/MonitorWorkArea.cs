@@ -91,7 +91,7 @@ namespace DesktopStudio
                 IntPtr next=IntPtr.Zero;
                 while((next=FindWindowEx(IntPtr.Zero,next,"Shell_SecondaryTrayWnd",null))!=IntPtr.Zero){
                     if(Array.IndexOf(owners,next)>=0){tray=next;break;}
-                    if(Screen.FromHandle(next).DeviceName==screen.DeviceName)tray=next;
+                    if(String.Equals(Screen.FromHandle(next).DeviceName,screen.DeviceName,StringComparison.OrdinalIgnoreCase))tray=next;
                 }
             }
             NativeRect raw;

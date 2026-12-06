@@ -1360,6 +1360,40 @@ RECT fullscreenRect(HWND f)
         return r;
     return {};
 }
+std::vector<RECT> fullscreenOcclusionRects(const std::vector<ZEntry> &order)
+{
+    std::vector<RECT> rects;
+    if (auto fg = fullscreenRect(foregroundApp()); !IsRectEmpty(&fg))
+        rects.push_back(fg);
+    for (const auto &entry : order)
+    {
+        if (IsRectEmpty(&entry.opaque))
+            continue;
+        auto m = MonitorFromWindow(entry.window, MONITOR_DEFAULTTONULL);
+        MONITORINFO mi{sizeof(mi)};
+        if (!m || !GetMonitorInfoW(m, &mi))
+            continue;
+        const auto &a = mi.rcMonitor;
+        const auto &r = entry.opaque;
+        if (r.left > a.left + 1 || r.right < a.right - 1 || r.top > a.top + 1 || r.bottom < a.bottom - 1)
+            continue;
+        // A non-foreground maximized window with a title bar is a regular maximized app, not fullscreen.
+        if (IsZoomed(entry.window) && (GetWindowLongPtrW(entry.window, GWL_STYLE) & WS_CAPTION) == WS_CAPTION)
+            continue;
+        rects.push_back(r);
+    }
+    return rects;
+}
+bool coveredByFullscreen(RECT rect, const std::vector<RECT> &fullRects)
+{
+    for (const auto &full : fullRects)
+    {
+        RECT overlap{};
+        if (IntersectRect(&overlap, &rect, &full) && EqualRect(&overlap, &rect))
+            return true;
+    }
+    return false;
+}
 // A hover highlight must never outlive the pointer. WM_MOUSELEAVE is lost when a press captured
 // the mouse and Start, Search or a panel opened on top of the item (the glow then showed through
 // Start's acrylic), so whenever the foreground changes every lit tile checks where the pointer is.
@@ -1389,11 +1423,16 @@ void updateHardwareReadouts();
 void visibility()
 {
     bool changed = false, mediaExposed = false, hardwareExposed=false;
-    auto full = fullscreenRect(foregroundApp());
+    std::vector<ZEntry> windowOrder;
+    std::vector<RECT> fullRects;
+    if (!locked && !screenOff)
+    {
+        EnumWindows(captureZOrder, reinterpret_cast<LPARAM>(&windowOrder));
+        fullRects = fullscreenOcclusionRects(windowOrder);
+    }
     for(auto &[screen,back]:dockBackings)
     {
-        RECT overlap{};
-        bool show=!locked && !screenOff && !(IntersectRect(&overlap,&back->rect,&full) && EqualRect(&overlap,&back->rect));
+        bool show=!locked && !screenOff && !coveredByFullscreen(back->rect,fullRects);
         if(show!=back->visible){
             back->visible=show;
             SetWindowPos(back->hwnd,nullptr,0,0,0,0,SWP_NOZORDER|SWP_NOACTIVATE|SWP_NOMOVE|SWP_NOSIZE|
@@ -1401,9 +1440,6 @@ void visibility()
             if(show)InvalidateRect(back->hwnd,nullptr,FALSE);
         }
     }
-    std::vector<ZEntry> windowOrder;
-    if (!locked && !screenOff)
-        EnumWindows(captureZOrder, reinterpret_cast<LPARAM>(&windowOrder));
     for (auto &t : tiles)
     {
         if (!t->hwnd)
@@ -1416,8 +1452,7 @@ void visibility()
             cancelPointer(*t);
         }
         bool edge = edgeWidget(t->w);
-        RECT overlap{};
-        bool fullOn = IntersectRect(&overlap, &t->rect, &full) && EqualRect(&overlap, &t->rect);
+        bool fullOn = coveredByFullscreen(t->rect, fullRects);
         // Bars are part of the shell: a cloak from Show desktop is undone by keepSurfaces, not obeyed.
         const bool shell = edge || t->w.surface == "pinned";
         bool present = !inhibited && !(edge && fullOn) && (shell || !cloaked(t->hwnd));
@@ -2745,10 +2780,14 @@ int trayIconDip(const Tile &tile)
     return int(row.icon);
 }
 // Panels open from the edge of their button that faces the middle of its display,
-// so a panel above a bottom dock (or below a top bar) never covers the bar itself.
+// so a panel above a bottom dock (or below a top bar) or beside a vertical dock never covers the bar itself.
 POINT panelAnchor(const Tile &tile)
 {
     POINT point{(tile.rect.left+tile.rect.right)/2,(tile.rect.top+tile.rect.bottom)/2};
+    if(verticalDock(current,tile.w.surface)){
+        point.x=current.dockEdge=="left"?tile.rect.right:tile.rect.left;
+        return point;
+    }
     if(tile.screen<monitors.size()){
         const RECT &area=monitors[tile.screen].monitor;
         point.y=point.y>=(area.top+area.bottom)/2?tile.rect.top:tile.rect.bottom;
@@ -2781,12 +2820,19 @@ bool quickSettingsReplaced()
 {
     return current.doc.get("shellPanels").get("control").get("fromIcons").flag(true);
 }
-// Win+A opens the control center beside a System area, battery or volume item on the display with the
-// foreground window, or at the bottom right of that display's work area, like Windows' quick settings.
-void openControlFromKey()
+HMONITOR activeTargetMonitor()
 {
     HWND foreground=GetForegroundWindow();
-    HMONITOR monitor=foreground?MonitorFromWindow(foreground,MONITOR_DEFAULTTOPRIMARY):MonitorFromPoint({0,0},MONITOR_DEFAULTTOPRIMARY);
+    if(foreground)return MonitorFromWindow(foreground,MONITOR_DEFAULTTOPRIMARY);
+    POINT cursor{};
+    GetCursorPos(&cursor);
+    return MonitorFromPoint(cursor,MONITOR_DEFAULTTOPRIMARY);
+}
+// Win+A opens the control center beside a System area, battery or volume item on the display with the
+// foreground window (or cursor), or at the bottom right of that display's work area, like Windows' quick settings.
+void openControlFromKey()
+{
+    HMONITOR monitor=activeTargetMonitor();
     Tile *anchor=nullptr;
     for(auto &t:tiles){
         const auto &k=t->w.type;
@@ -2802,30 +2848,27 @@ void openControlFromKey()
     launchExe(join(binDir(),L"Panels.exe"),L"--panel control --profile "+quote(layoutFile)+L" --x "+std::to_wstring(point.x)+
               L" --y "+std::to_wstring(point.y)+L" --parent "+std::to_wstring(GetCurrentProcessId())+L" --toggle --activate");
 }
+POINT resolveStartAnchor(HMONITOR monitor,const RECT &workRect,const std::vector<Display> &ds,const std::vector<std::unique_ptr<Tile>> &tileList)
+{
+    const Tile *anchor=nullptr;
+    for(const auto &t:tileList){
+        const bool start=t->w.type=="startMenu" || (t->w.type=="launcher" && t->w.path.empty());
+        if(!start || !t->visible || !t->hwnd)continue;
+        if(t->screen<ds.size() && ds[t->screen].handle==monitor){anchor=t.get();break;}
+    }
+    if(anchor && anchor->screen<ds.size() && ds[anchor->screen].handle==monitor)return panelAnchor(*anchor);
+    return {(workRect.left+workRect.right)/2,workRect.bottom-8};
+}
 // The Windows key opens Studio's Start near a visible Start or empty Launcher widget on the
-// display with the foreground window, or above the bottom center of that display's work area.
+// display with the foreground window (or cursor), or above the bottom center of that display's work area.
 // A second press closes it again.
 void openStartFromKey()
 {
     if(current.doc.get("shellPanels").get("start").get("host").str()!="studio")return;
-    HWND foreground=GetForegroundWindow();
-    HMONITOR monitor=foreground?MonitorFromWindow(foreground,MONITOR_DEFAULTTOPRIMARY):nullptr;
-    if(!monitor){POINT cursor{};GetCursorPos(&cursor);monitor=MonitorFromPoint(cursor,MONITOR_DEFAULTTOPRIMARY);}
-    const Tile *anchor=nullptr;
-    for(auto &t:tiles){
-        const bool start=t->w.type=="startMenu" || (t->w.type=="launcher" && t->w.path.empty());
-        if(!start || !t->visible || !t->hwnd)continue;
-        const bool here=t->screen<monitors.size() && monitors[t->screen].handle==monitor;
-        if(here || !anchor)anchor=t.get();
-        if(here)break;
-    }
-    POINT point{};
-    if(anchor)point=panelAnchor(*anchor);
-    else{
-        MONITORINFO info{sizeof(info)};
-        if(!GetMonitorInfoW(monitor,&info))return;
-        point={(info.rcWork.left+info.rcWork.right)/2,info.rcWork.bottom};
-    }
+    HMONITOR monitor=activeTargetMonitor();
+    MONITORINFO info{sizeof(info)};
+    if(!GetMonitorInfoW(monitor,&info))return;
+    POINT point=resolveStartAnchor(monitor,info.rcWork,monitors,tiles);
     launchExe(join(binDir(),L"Panels.exe"),L"--panel start --profile "+quote(layoutFile)+L" --x "+std::to_wstring(point.x)+
               L" --y "+std::to_wstring(point.y)+L" --parent "+std::to_wstring(GetCurrentProcessId())+L" --activate --toggle");
 }
@@ -3212,9 +3255,12 @@ bool saveDrop(Tile &t, POINT p, unsigned modifiers)
         {
             if (v.get("id").str() != t.w.id)
                 continue;
-            v["monitor"] = i;
-            v["monitorDevice"] = utf8(d.name);
             bool toEdge = target == "top" || target == "dock";
+            if (!(t.w.allMonitors && toEdge && target == t.w.surface))
+            {
+                v["monitor"] = i;
+                v["monitorDevice"] = utf8(d.name);
+            }
             if (toEdge != edgeWidget(t.w))
             {
                 const std::string from = toEdge ? "desktop" : "bar", to = toEdge ? "bar" : "desktop";
@@ -4310,28 +4356,47 @@ void syncDockBackings(const std::vector<Placed> &placement)
         }
     }
 }
-// Describe the top bar surface at the middle of the primary display: the shared bar background, or
+// Describe the top bar surface at the middle of the target display: the shared bar background, or
 // the item that spans the middle. The island grows downward out of its lower edge in its fill.
+std::wstring islandBarAnchorForMonitor(size_t i,const std::vector<Display> &ds)
+{
+    if(i>=ds.size())return {};
+    const auto &d=ds[i];
+    const LONG middle=d.monitor.left+widthOf(d.monitor)/2;
+    const Tile *anchor=nullptr;
+    auto backing=dockBackings.find({i,std::string("top")});
+    if(backing!=dockBackings.end() && backing->second->hwnd)anchor=backing->second.get();
+    else for(auto &t:tiles)
+        if(t->screen==i && t->w.surface=="top" && t->hwnd && t->rect.left<=middle && t->rect.right>middle){anchor=t.get();break;}
+    if(!anchor || IsRectEmpty(&anchor->rect))return {};
+    const auto &theme=tileTheme(anchor->w);
+    wchar_t text[160];
+    swprintf(text,160,L" --anchor %ld,%ld,%ld,%ld --anchor-fill %06X --anchor-opacity %d --anchor-blur %d",
+             anchor->rect.left,anchor->rect.top,anchor->rect.right,anchor->rect.bottom,theme.bg&0xffffff,
+             int(std::lround(materialFaceOpacity(*anchor))),wantsBackdropBlur(*anchor)?1:0);
+    return text;
+}
+std::wstring islandAnchorArgsFor(const Profile &p,const std::vector<Display> &ds)
+{
+    if(p.islandMonitor=="all"){
+        std::wstring args=L" --monitor all";
+        int idx=resolveIslandMonitorIndex(ds,"primary");
+        if(idx>=0)args+=islandBarAnchorForMonitor(size_t(idx),ds);
+        return args;
+    }
+    if(p.islandMonitor.empty() || p.islandMonitor=="primary"){
+        int idx=resolveIslandMonitorIndex(ds,"primary");
+        return idx>=0?islandBarAnchorForMonitor(size_t(idx),ds):std::wstring{};
+    }
+    int idx=resolveIslandMonitorIndex(ds,p.islandMonitor);
+    std::wstring target=(idx>=0 && idx<int(ds.size()))?ds[idx].name:wide(p.islandMonitor);
+    std::wstring args=L" --monitor "+quote(target);
+    if(idx>=0)args+=islandBarAnchorForMonitor(size_t(idx),ds);
+    return args;
+}
 std::wstring islandAnchorArgs()
 {
-    for(size_t i=0;i<monitors.size();++i){
-        const auto &d=monitors[i];
-        if(!d.primary)continue;
-        const LONG middle=d.monitor.left+widthOf(d.monitor)/2;
-        const Tile *anchor=nullptr;
-        auto backing=dockBackings.find({i,std::string("top")});
-        if(backing!=dockBackings.end() && backing->second->hwnd)anchor=backing->second.get();
-        else for(auto &t:tiles)
-            if(t->screen==i && t->w.surface=="top" && t->hwnd && t->rect.left<=middle && t->rect.right>middle){anchor=t.get();break;}
-        if(!anchor || IsRectEmpty(&anchor->rect))return {};
-        const auto &theme=tileTheme(anchor->w);
-        wchar_t text[160];
-        swprintf(text,160,L" --anchor %ld,%ld,%ld,%ld --anchor-fill %06X --anchor-opacity %d --anchor-blur %d",
-                 anchor->rect.left,anchor->rect.top,anchor->rect.right,anchor->rect.bottom,theme.bg&0xffffff,
-                 int(std::lround(materialFaceOpacity(*anchor))),wantsBackdropBlur(*anchor)?1:0);
-        return text;
-    }
-    return {};
+    return islandAnchorArgsFor(current,monitors);
 }
 void noteEdges();
 void noteTilesApplied();
@@ -4459,9 +4524,25 @@ void recheckEdges()
 {
     if (!building && !ending && repositionEdges()) reflow(false);
 }
+UINT tileDestinationDpi(const Tile &t)
+{
+    if(t.hwnd && !harness){
+        if(HMONITOR m=MonitorFromWindow(t.hwnd,MONITOR_DEFAULTTONULL)){
+            for(const auto &d:monitors)
+                if(d.handle==m)return d.dpi;
+            using DpiFn=HRESULT(WINAPI *)(HMONITOR,int,UINT *,UINT *);
+            static auto fn=reinterpret_cast<DpiFn>(GetProcAddress(GetModuleHandleW(L"shcore.dll"),"GetDpiForMonitor"));
+            if(!fn)fn=reinterpret_cast<DpiFn>(GetProcAddress(LoadLibraryW(L"shcore.dll"),"GetDpiForMonitor"));
+            UINT dx=96,dy=96;
+            if(fn && SUCCEEDED(fn(m,0,&dx,&dy)) && dx>0)return dx;
+        }
+    }
+    return displayAt(t.screen).dpi;
+}
 void resizeTileTarget(Tile &t,int width,int height)
 {
     if (!t.target) return;
+    const UINT dpi=tileDestinationDpi(t);
     HRESULT hr=E_FAIL;
     if(usesLayeredTile(t)) t.layered.close();
     else if (t.layer.chain)
@@ -4469,11 +4550,15 @@ void resizeTileTarget(Tile &t,int width,int height)
         t.appImages.clear();
         release(t.sleeve); t.sleeveKey.clear();
         release(t.material); release(t.brush); t.releaseRenderTarget();
-        hr=t.layer.resize(compositor,d2d,width,height,displayAt(t.screen).dpi,
+        hr=t.layer.resize(compositor,d2d,width,height,dpi,
                           tileTheme(t.w).radius,&t.target);
         if (SUCCEEDED(hr)) hr=t.target->CreateSolidColorBrush(rgb(0),&t.brush);
     }
-    else if (t.hwndTarget) hr=t.hwndTarget->Resize(D2D1::SizeU(width,height));
+    else if (t.hwndTarget)
+    {
+        t.hwndTarget->SetDpi(float(dpi),float(dpi));
+        hr=t.hwndTarget->Resize(D2D1::SizeU(width,height));
+    }
     if (FAILED(hr) && hr!=E_FAIL && graphicsDeviceLost(hr)) requestGraphicsReset();
     if (FAILED(hr))
     {
@@ -4504,6 +4589,7 @@ void updateContentPlacement(bool duringDrag)
     if (repositionEdges()) refreshMonitors(true);
     auto layout=arrange(current,monitors,reserved);
     for (const auto &entry:layout) {
+        if (entry.w->allMonitors) continue;
         auto it=std::find_if(tiles.begin(),tiles.end(),[&](const auto &tile){return tile->w.id==entry.w->id;});
         if (it!=tiles.end() && (*it)->screen!=size_t(entry.monitor)) {
             building=false;
@@ -4526,12 +4612,12 @@ void updateContentPlacement(bool duringDrag)
         positionTileWindow(*back,before->second,harness,true);
         glides.push_back({back.get(),before->second,target});
     }
-    std::set<std::string> placed;
+    std::set<std::pair<std::string,size_t>> placed;
     bool geometryChanged=false;
     for (const auto &entry:layout)
     {
-        placed.insert(entry.w->id);
-        auto it=std::find_if(tiles.begin(),tiles.end(),[&](const auto &tile){return tile->w.id==entry.w->id;});
+        placed.insert({entry.w->id,size_t(entry.monitor)});
+        auto it=std::find_if(tiles.begin(),tiles.end(),[&](const auto &tile){return tile->w.id==entry.w->id && tile->screen==size_t(entry.monitor);});
         if (it==tiles.end())
         {
             auto t=std::make_unique<Tile>();
@@ -4552,7 +4638,7 @@ void updateContentPlacement(bool duringDrag)
         geometryChanged|=positionTileWindow(t,entry.rect,harness,true);
     }
     auto oldCount=tiles.size();
-    tiles.erase(std::remove_if(tiles.begin(),tiles.end(),[&](const auto &t){return !placed.count(t->w.id);}),tiles.end());
+    tiles.erase(std::remove_if(tiles.begin(),tiles.end(),[&](const auto &t){return !placed.count({t->w.id,t->screen});}),tiles.end());
     building=false;
     settleJoins();
     if(!glides.empty()){
@@ -4873,6 +4959,27 @@ void keepSurfaces(bool fromDesktop)
                               std::to_wstring(cloakedCount)+L" cloaked (kind "+std::to_wstring(cloakKinds)+L")"+(fromDesktop?L" after Show desktop":L""));
     visibility();
 }
+bool displaysDiffer(const std::vector<Display> &a,const std::vector<Display> &b)
+{
+    if(a.size()!=b.size())return true;
+    for(size_t i=0;i<a.size();++i)
+        if(a[i].handle!=b[i].handle || a[i].name!=b[i].name || a[i].dpi!=b[i].dpi ||
+           !EqualRect(&a[i].monitor,&b[i].monitor) || !EqualRect(&a[i].work,&b[i].work) ||
+           a[i].autoHideEdges!=b[i].autoHideEdges || a[i].nativeTaskbarPixels!=b[i].nativeTaskbarPixels ||
+           a[i].nativeTaskbarEdge!=b[i].nativeTaskbarEdge || a[i].nativeTaskbarOwned!=b[i].nativeTaskbarOwned ||
+           a[i].nativeTaskbarAutoHide!=b[i].nativeTaskbarAutoHide)
+            return true;
+    return false;
+}
+void resyncMonitorsAndTaskbar()
+{
+    if(ending || harness || preview)return;
+    const auto previous=monitors;
+    refreshMonitors(!edges.empty());
+    const bool topologyChanged=displaysDiffer(previous,monitors);
+    if(nativeTaskbar.sync(current,monitors) || topologyChanged)
+        oneShot(TimerLayout,60);
+}
 LRESULT CALLBACK controlProc(HWND w, UINT msg, WPARAM wp, LPARAM lp)
 {
     // Test fixtures only (see lifecycle::testHangMessage): block the UI thread for good.
@@ -4930,7 +5037,10 @@ LRESULT CALLBACK controlProc(HWND w, UINT msg, WPARAM wp, LPARAM lp)
         return 0;
     case NativeTrayChanged:
         nativeTrayMessagePending=false;
-        if(!ending && !harness && !preview && nativeTaskbar.sync(current,monitors))oneShot(TimerLayout,60);
+        if(!ending && !harness && !preview){
+            if(NativeTaskbarLease::hasUnknownMonitor(monitors))refreshMonitors(!edges.empty());
+            if(nativeTaskbar.sync(current,monitors))oneShot(TimerLayout,60);
+        }
         return 0;
     case TrayIconsRefresh:
         if(!ending && !galleryMode)refreshTrayIcons();
@@ -5164,17 +5274,7 @@ LRESULT CALLBACK controlProc(HWND w, UINT msg, WPARAM wp, LPARAM lp)
         if (!building && (wp == SPI_SETWORKAREA || (lp && _wcsicmp(reinterpret_cast<LPCWSTR>(lp), L"TraySettings") == 0)))
         {
             auto d = displays();
-            bool changed = d.size() != monitors.size();
-            if (!changed)
-                for (size_t i = 0; i < d.size(); i++)
-                    if (!EqualRect(&d[i].work, &monitors[i].work) || d[i].autoHideEdges != monitors[i].autoHideEdges ||
-                        d[i].nativeTaskbarPixels!=monitors[i].nativeTaskbarPixels || d[i].nativeTaskbarEdge!=monitors[i].nativeTaskbarEdge ||
-                        d[i].nativeTaskbarOwned!=monitors[i].nativeTaskbarOwned || d[i].nativeTaskbarAutoHide!=monitors[i].nativeTaskbarAutoHide)
-                    {
-                        changed = true;
-                        break;
-                    }
-            if (changed)
+            if (displaysDiffer(d, monitors))
                 oneShot(TimerLayout, 170);
         }
         else
@@ -5192,6 +5292,8 @@ LRESULT CALLBACK controlProc(HWND w, UINT msg, WPARAM wp, LPARAM lp)
         if (wp == WTS_SESSION_LOCK || wp == WTS_SESSION_UNLOCK)
         {
             locked = wp == WTS_SESSION_LOCK;
+            if (wp == WTS_SESSION_UNLOCK)
+                resyncMonitorsAndTaskbar();
             islandProcess.sync();wallpaperProcess.sync();lidFoldProcess.sync();
             visibility();
             adjustDemand();
@@ -5234,6 +5336,7 @@ LRESULT CALLBACK controlProc(HWND w, UINT msg, WPARAM wp, LPARAM lp)
         {
             screenOff = false;
             sensors.invalidateAdapters();
+            resyncMonitorsAndTaskbar();
             islandProcess.sync();wallpaperProcess.sync();lidFoldProcess.sync();
             visibility();
             adjustDemand();
@@ -5791,6 +5894,127 @@ int acceptance(const std::wstring &dir)
         compositor.preferDiscrete = (current.gpuMode == "dgpu");
         resetGraphics();
         add("gpuHandoffAndFallback", handoffOk);
+    }
+    {
+        bool mmOk = true;
+        Display d0{reinterpret_cast<HMONITOR>(1), {0, 0, 1920, 1080}, {0, 0, 1920, 1040}, 96, L"\\\\.\\DISPLAY1", true};
+        Display d1{reinterpret_cast<HMONITOR>(2), {1920, 0, 3840, 1080}, {1920, 0, 3840, 1080}, 144, L"\\\\.\\DISPLAY3", false};
+        std::vector<Display> ds{d0, d1};
+        linkDisplays(ds);
+
+        // 1. "all" widget targeting across connected displays + invalid string rejection.
+        try
+        {
+            auto allProf = profileFrom(R"({"version":1,"widgets":[{"id":"allbar","type":"clock","surface":"top","monitor":"all","width":120,"height":36},{"id":"p0","type":"cpu","surface":"desktop","monitor":0,"width":160,"height":80}]})");
+            const auto &aw = allProf.widgets[0];
+            mmOk &= aw.allMonitors && onDisplay(aw, 0, ds[0]) && onDisplay(aw, 1, ds[1]);
+            auto placed = arrange(allProf, ds);
+            mmOk &= placed.size() == 3 && placed[0].w->id == "allbar" && placed[0].monitor == 0 &&
+                    placed[1].w->id == "p0" && placed[1].monitor == 0 &&
+                    placed[2].w->id == "allbar" && placed[2].monitor == 1;
+        }
+        catch (...) { mmOk = false; }
+        {
+            bool rejected = false;
+            try { profileFrom(R"({"version":1,"widgets":[{"id":"bad","type":"clock","monitor":"secondary"}]})"); }
+            catch (const std::exception &) { rejected = true; }
+            mmOk &= rejected;
+        }
+
+        // 2. Disconnected monitorDevice non-collision: never fall back onto a different display holding that index.
+        {
+            Widget pinned;
+            pinned.monitor = 1;
+            pinned.monitorDevice = L"\\\\.\\DISPLAY2";
+            mmOk &= !onDisplay(pinned, 0, ds[0]) && !onDisplay(pinned, 1, ds[1]);
+            Widget matched;
+            matched.monitor = 0;
+            matched.monitorDevice = L"\\\\.\\display3";
+            mmOk &= !onDisplay(matched, 0, ds[0]) && onDisplay(matched, 1, ds[1]);
+        }
+
+        // 3. island.monitor validation & --monitor arg generation.
+        try
+        {
+            auto iDef = profileFrom(R"({"version":1,"dynamicIsland":{"enabled":true},"widgets":[]})");
+            auto iPri = profileFrom(R"({"version":1,"dynamicIsland":{"enabled":true,"monitor":"primary"},"widgets":[]})");
+            auto iAll = profileFrom(R"({"version":1,"dynamicIsland":{"enabled":true,"monitor":"all"},"widgets":[]})");
+            auto iDev = profileFrom(R"({"version":1,"dynamicIsland":{"enabled":true,"monitor":"\\\\.\\DISPLAY3"},"widgets":[]})");
+            auto iIdx = profileFrom(R"({"version":1,"dynamicIsland":{"enabled":true,"monitor":"1"},"widgets":[]})");
+            auto iNum = profileFrom(R"({"version":1,"dynamicIsland":{"enabled":true,"monitor":1},"widgets":[]})");
+            mmOk &= iDef.islandMonitor == "primary" && iPri.islandMonitor == "primary" &&
+                    iAll.islandMonitor == "all" && iDev.islandMonitor == "\\\\.\\DISPLAY3" &&
+                    iIdx.islandMonitor == "1" && iNum.islandMonitor == "1" &&
+                    iAll.islandSignature != iPri.islandSignature &&
+                    resolveIslandMonitorIndex(ds, "primary") == 0 &&
+                    resolveIslandMonitorIndex(ds, "all") == -1 &&
+                    resolveIslandMonitorIndex(ds, "1") == 1 &&
+                    resolveIslandMonitorIndex(ds, "\\\\.\\display3") == 1 &&
+                    resolveIslandMonitorIndex(ds, "\\\\.\\DISPLAY9") == -1;
+            mmOk &= islandAnchorArgsFor(iPri, ds).find(L"--monitor") == std::wstring::npos &&
+                    islandAnchorArgsFor(iAll, ds).find(L"--monitor all") != std::wstring::npos &&
+                    islandAnchorArgsFor(iIdx, ds).find(L"--monitor \"\\\\.\\DISPLAY3\"") != std::wstring::npos;
+        }
+        catch (...) { mmOk = false; }
+        for (const char *badIsland : {R"({"version":1,"dynamicIsland":{"enabled":true,"monitor":""},"widgets":[]})",
+                                      R"({"version":1,"dynamicIsland":{"enabled":true,"monitor":-1},"widgets":[]})",
+                                      R"({"version":1,"dynamicIsland":{"enabled":true,"monitor":true},"widgets":[]})",
+                                      R"({"version":1,"dynamicIsland":{"enabled":true,"monitor":{}},"widgets":[]})"})
+        {
+            bool rejected = false;
+            try { profileFrom(badIsland); } catch (const std::exception &) { rejected = true; }
+            mmOk &= rejected;
+        }
+
+        // 4. panelAnchor (including vertical docks), Start fallback, and per-monitor fullscreen occlusion.
+        {
+            auto savedMonitors = monitors;
+            auto savedDockEdge = current.dockEdge;
+            monitors = ds;
+
+            Tile bottomTile; bottomTile.screen = 0; bottomTile.w.surface = "dock"; bottomTile.rect = {500, 1032, 548, 1080};
+            current.dockEdge = "bottom";
+            POINT bp = panelAnchor(bottomTile);
+            mmOk &= bp.x == 524 && bp.y == 1032;
+
+            Tile topTile; topTile.screen = 0; topTile.w.surface = "top"; topTile.rect = {500, 0, 548, 40};
+            POINT tp = panelAnchor(topTile);
+            mmOk &= tp.x == 524 && tp.y == 40;
+
+            Tile leftTile; leftTile.screen = 0; leftTile.w.surface = "dock"; leftTile.rect = {0, 400, 48, 448};
+            current.dockEdge = "left";
+            POINT lp = panelAnchor(leftTile);
+            mmOk &= lp.x == 48 && lp.y == 424;
+
+            Tile rightTile; rightTile.screen = 0; rightTile.w.surface = "dock"; rightTile.rect = {1872, 400, 1920, 448};
+            current.dockEdge = "right";
+            POINT rp = panelAnchor(rightTile);
+            mmOk &= rp.x == 1872 && rp.y == 424;
+
+            current.dockEdge = "bottom";
+            std::vector<std::unique_ptr<Tile>> fakeTiles;
+            auto st = std::make_unique<Tile>();
+            st->screen = 0;
+            st->w.type = "startMenu";
+            st->w.surface = "dock";
+            st->rect = {100, 1032, 148, 1080};
+            st->visible = true;
+            st->hwnd = reinterpret_cast<HWND>(1);
+            fakeTiles.push_back(std::move(st));
+            // Monitor 2 has no Start tile: must NOT reuse Monitor 1's tile and must fall back to rcWork.bottom - 8.
+            POINT s2 = resolveStartAnchor(d1.handle, d1.work, ds, fakeTiles);
+            mmOk &= s2.x == (d1.work.left + d1.work.right) / 2 && s2.y == d1.work.bottom - 8;
+            // Monitor 1 has a Start tile: must anchor to Monitor 1's Start tile.
+            POINT s1 = resolveStartAnchor(d0.handle, d0.work, ds, fakeTiles);
+            mmOk &= s1.x == 124 && s1.y == 1032;
+
+            std::vector<RECT> full2{d1.monitor};
+            mmOk &= coveredByFullscreen({1920, 0, 3840, 40}, full2) && !coveredByFullscreen({0, 0, 1920, 40}, full2);
+
+            current.dockEdge = savedDockEdge;
+            monitors = std::move(savedMonitors);
+        }
+        add("multiMonitorValidation", mmOk);
     }
     results["passed"] = ok;
     bool wrote = writeAtomic(join(dir, L"runtime-acceptance.json"), json::dump(results));

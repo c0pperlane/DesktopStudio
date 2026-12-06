@@ -42,7 +42,7 @@ class QuickshellScreenInfo: public QObject {
 	/// The number of device-independent (scaled) pixels per millimeter.
 	Q_PROPERTY(qreal logicalPixelDensity READ logicalPixelDensity NOTIFY logicalPixelDensityChanged);
 	/// The ratio between physical pixels and device-independent (scaled) pixels.
-	Q_PROPERTY(qreal devicePixelRatio READ devicePixelRatio NOTIFY physicalPixelDensityChanged);
+	Q_PROPERTY(qreal devicePixelRatio READ devicePixelRatio NOTIFY devicePixelRatioChanged);
 	Q_PROPERTY(Qt::ScreenOrientation orientation READ orientation NOTIFY orientationChanged);
 	Q_PROPERTY(Qt::ScreenOrientation primaryOrientation READ primaryOrientation NOTIFY primaryOrientationChanged);
 	// clang-format on
@@ -77,6 +77,7 @@ signals:
 	void geometryChanged();
 	void physicalPixelDensityChanged();
 	void logicalPixelDensityChanged();
+	void devicePixelRatioChanged();
 	void orientationChanged();
 	void primaryOrientationChanged();
 

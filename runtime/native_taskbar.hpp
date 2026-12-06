@@ -114,11 +114,16 @@ class NativeTaskbarLease
     template<class Visit> static bool visit(Visit f)
     {
         DWORD shellPid=0;
-        GetWindowThreadProcessId(FindWindowW(L"Progman",nullptr),&shellPid);
+        if(HWND progman=FindWindowW(L"Progman",nullptr))
+            GetWindowThreadProcessId(progman,&shellPid);
+        if(!shellPid)
+            if(HWND trayWin=FindWindowW(L"Shell_TrayWnd",nullptr))
+                GetWindowThreadProcessId(trayWin,&shellPid);
         bool changed=false;
         for(auto cls:{L"Shell_TrayWnd",L"Shell_SecondaryTrayWnd"}){
             HWND w=nullptr;
-            while((w=FindWindowExW(nullptr,w,cls,nullptr))){                DWORD pid=0;
+            while((w=FindWindowExW(nullptr,w,cls,nullptr))){
+                DWORD pid=0;
                 GetWindowThreadProcessId(w,&pid);
                 const auto mark=reinterpret_cast<Stamp>(GetPropW(w,NativeTaskbarOwnerProp));
                 changed|=f(w,mark,shellPid && pid==shellPid,wcscmp(cls,L"Shell_TrayWnd")==0);
@@ -196,6 +201,18 @@ public:
         const auto cls=classname(w);
         return cls==L"Shell_TrayWnd" || cls==L"Shell_SecondaryTrayWnd" || cls==L"Progman";
     }
+    static bool hasUnknownMonitor(const std::vector<Display> &screens)
+    {
+        for(auto cls:{L"Shell_TrayWnd",L"Shell_SecondaryTrayWnd"}){
+            HWND w=nullptr;
+            while((w=FindWindowExW(nullptr,w,cls,nullptr))){
+                HMONITOR m=MonitorFromWindow(w,MONITOR_DEFAULTTONULL);
+                if(m && std::none_of(screens.begin(),screens.end(),[&](const Display &d){return d.handle==m;}))
+                    return true;
+            }
+        }
+        return false;
+    }
     static bool screenReaderRunning()
     {
         BOOL on=FALSE;
@@ -259,7 +276,10 @@ public:
                     Stamp original=mark ? (mark&1) : Stamp(visible);
                     if(!SetPropW(w,NativeTaskbarOwnerProp,reinterpret_cast<HANDLE>(owner|original)))return false;
                 }
-                if(visible)ShowWindowAsync(w,SW_HIDE);
+                if(visible){
+                    ShowWindowAsync(w,SW_HIDE);
+                    changed=true;
+                }
                 return changed;
             });
         });

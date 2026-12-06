@@ -1,5 +1,6 @@
 #include "panelwindow.hpp"
 
+#include <algorithm>
 #include <cmath>
 
 #include <qcoreapplication.h>
@@ -9,6 +10,7 @@
 #include <qloggingcategory.h>
 #include <qqmlengine.h>
 #include <qtimer.h>
+#include <QtGui/qscreen_platform.h>
 
 #include <windows.h>
 #include <dwmapi.h>
@@ -19,6 +21,7 @@
 #include "core/qmlscreen.hpp"
 #include "host/gamemode.hpp"
 #include "modules/desktop/desktopmodel.hpp"
+#include "modules/support/sessionlock.hpp"
 #include "modules/support/stubhost.hpp"
 
 Q_LOGGING_CATEGORY(logPanel, "qmlhost.panel", QtInfoMsg);
@@ -32,6 +35,7 @@ bool renderMode() { return qmlhost::stubConfig().renderMode; }
 // Game mode (GUI thread): monitor of the full-screen app in front, and that window.
 quintptr gFullscreenMonitor = 0; // NOLINT
 quintptr gFullscreenWindow = 0;  // NOLINT
+qint64 gLastOwnAppBarCommitMs = 0; // NOLINT
 
 bool regionMaskMode() {
 	static const bool region = qEnvironmentVariable("QMLHOST_MASK_MODE") == "region";
@@ -109,6 +113,31 @@ UINT abEdge(Qt::Edge edge) {
 	return ABE_TOP;
 }
 
+bool resolveTargetMonitor(QScreen* trackedScreen, HWND hwnd, HMONITOR* outMonitor, MONITORINFO* outInfo) {
+	HMONITOR mon = nullptr;
+	if (trackedScreen) {
+		if (auto* ws = trackedScreen->nativeInterface<QNativeInterface::QWindowsScreen>()) {
+			mon = ws->handle();
+		}
+	}
+	if (mon == nullptr && hwnd != nullptr) {
+		mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+	}
+	if (mon == nullptr) return false;
+	MONITORINFO mi {};
+	mi.cbSize = sizeof(mi);
+	if (!GetMonitorInfoW(mon, &mi)) {
+		HMONITOR fallback = hwnd ? MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) : nullptr;
+		if (fallback == nullptr || fallback == mon) return false;
+		mi.cbSize = sizeof(mi);
+		if (!GetMonitorInfoW(fallback, &mi)) return false;
+		mon = fallback;
+	}
+	*outMonitor = mon;
+	*outInfo = mi;
+	return true;
+}
+
 } // namespace
 
 // ---------------------------------------------------------------------------- native window
@@ -172,10 +201,15 @@ WinPanelWindow::WinPanelWindow(QObject* parent): ProxyWindowBase(parent) {
 	this->mAppBarDebounceTimer.setSingleShot(true);
 	this->mAppBarDebounceTimer.setInterval(150);
 	QObject::connect(&this->mAppBarDebounceTimer, &QTimer::timeout, this, &WinPanelWindow::flushDebouncedAppBar);
+
+	this->mAppBarPosChangedTimer.setSingleShot(true);
+	this->mAppBarPosChangedTimer.setInterval(150);
+	QObject::connect(&this->mAppBarPosChangedTimer, &QTimer::timeout, this, &WinPanelWindow::onAppBarPosChangedDebounced);
 }
 
 WinPanelWindow::~WinPanelWindow() {
 	this->mAppBarDebounceTimer.stop();
+	this->mAppBarPosChangedTimer.stop();
 	// Only release the AppBar if we still own the native window (a reload hands it over).
 	this->releaseAppBar();
 	panels().removeAll(QPointer<WinPanelWindow>(this));
@@ -216,11 +250,23 @@ void WinPanelWindow::connectWindow() {
 	this->mTransparentForInput = this->window->flags().testFlag(Qt::WindowTransparentForInput);
 	this->mPinnedHwnd = nullptr;
 	this->mLastZOrderInsert = nullptr;
+	if (!renderMode() && this->window->handle() != nullptr && static_cast<WinProxiedWindow*>(this->window)->appbar.active) {
+		this->mAppBarHwnd = reinterpret_cast<HWND>(this->window->winId());
+	} else {
+		this->mAppBarHwnd = nullptr;
+	}
 
 	if (!panels().contains(QPointer<WinPanelWindow>(this))) panels().append(this);
 
 	QObject::connect(this->window, &QWindow::visibleChanged, this, &WinPanelWindow::onBackingVisibleChanged);
+	QObject::connect(this->window, &QWindow::screenChanged, this, [this](QScreen*) {
+		this->updateScreen();
+	});
+	QObject::connect(this, &ProxyWindowBase::windowDestroyed, this, &WinPanelWindow::releaseAppBar, Qt::UniqueConnection);
 	QObject::connect(this->window, &QObject::destroyed, this, [this] {
+		this->mDestroyingWindow = true;
+		this->releaseAppBar();
+		this->mDestroyingWindow = false;
 		this->mNativeMaskCleared = false;
 		this->mTransparentForInput = false;
 		this->mPinnedHwnd = nullptr;
@@ -379,8 +425,10 @@ void WinPanelWindow::onWindowPosChanging(void* windowPos) {
 void WinPanelWindow::onBackingVisibleChanged() {
 	if (this->window == nullptr) return;
 	if (this->window->isVisible()) {
-		this->applyNativeStyle(true);
+		// Position on the tracked monitor BEFORE applyNativeStyle() so demotedForFullscreen()
+		// inspects the panel's real HMONITOR rather than primary (0,0).
 		this->updateDimensions();
+		this->applyNativeStyle(true);
 		QMetaObject::invokeMethod(this, "updateDimensionsSlot", Qt::QueuedConnection);
 		this->focusWanted = this->effectiveFocusable();
 		if (this->focusWanted && (this->bKeyboardFocus.value() == FocusExclusive || intentRecent()))
@@ -422,9 +470,19 @@ void WinPanelWindow::updateScreen() {
 	if (screen) {
 		QObject::connect(screen, &QScreen::geometryChanged, this, &WinPanelWindow::updateDimensionsSlot);
 		QObject::connect(screen, &QScreen::availableGeometryChanged, this, &WinPanelWindow::updateDimensionsSlot);
+		QObject::connect(screen, &QObject::destroyed, this, &WinPanelWindow::onTrackedScreenDestroyed);
 	}
 	this->releaseAppBar(); // monitor changed
 	this->updateDimensions();
+}
+
+void WinPanelWindow::onTrackedScreenDestroyed(QObject* screen) {
+	this->releaseAppBar();
+	if (this->mTrackedScreen == screen) this->mTrackedScreen = nullptr;
+	if (this->mScreen == screen) this->mScreen = nullptr;
+	if (this->window && this->window->screen() && this->window->screen() != screen) {
+		this->updateScreen();
+	}
 }
 
 int WinPanelWindow::commitAppBar(Qt::Edge edge, int thickness, const RECT& monitorRc, const QRect& monitorRect, double scale) {
@@ -434,39 +492,64 @@ int WinPanelWindow::commitAppBar(Qt::Edge edge, int thickness, const RECT& monit
 
 	auto& st = win->appbar;
 	RECT granted {};
+	gLastOwnAppBarCommitMs = QDateTime::currentMSecsSinceEpoch();
 	auto ok = appbar::reserve(h, abEdge(edge), monitorRc, thickness, &granted);
+	gLastOwnAppBarCommitMs = QDateTime::currentMSecsSinceEpoch();
 	qCInfo(logPanel) << "AppBar reserve edge" << int(edge) << "thickness" << thickness << "ok" << ok
 	                 << "granted" << granted.left << granted.top << granted.right << granted.bottom;
-	if (ok) {
-		auto check = appbar::checkGrantedLive(abEdge(edge), monitorRc, granted);
-		if (check.explained())
-			qCWarning(logPanel).noquote()
-			    << QString("AppBar edge %1 granted %2 px inside the monitor edge: that space is Windows' taskbar, "
-			               "hidden by Desktop Studio but still holding its app bar (not auto-hide). The runtime "
-			               "switches it to auto-hide in exclusive mode; until then this bar stacks above it.")
-			           .arg(int(edge))
-			           .arg(check.gap);
-		else if (check.gap > 0)
-			qCInfo(logPanel) << "AppBar edge" << int(edge) << "offset" << check.gap << "px by other app bars"
-			                 << "(hidden Desktop Studio taskbar:" << check.hiddenTaskbar << "px)";
-		st.active = true;
-		st.edge = int(edge);
-		st.thickness = thickness;
-		st.monitor = monitorRect;
-		switch (edge) {
-		case Qt::TopEdge: st.offsetPx = granted.top - monitorRc.top; break;
-		case Qt::BottomEdge: st.offsetPx = monitorRc.bottom - granted.bottom; break;
-		case Qt::LeftEdge: st.offsetPx = granted.left - monitorRc.left; break;
-		case Qt::RightEdge: st.offsetPx = monitorRc.right - granted.right; break;
-		}
-		// The work area moved with this bar: have this process's tiler re-read rcWork now
-		// rather than wait for Explorer's SPI_SETWORKAREA broadcast (wm/manager.cpp).
-		HWND tiler = nullptr;
-		while ((tiler = FindWindowExW(nullptr, tiler, L"DesktopStudio.QmlHost.Tiling", nullptr)) != nullptr) {
-			DWORD pid = 0;
-			GetWindowThreadProcessId(tiler, &pid);
-			if (pid == GetCurrentProcessId()) PostMessageW(tiler, WM_SETTINGCHANGE, SPI_SETWORKAREA, 0);
-		}
+	if (!ok || !appbar::rectIntersectsMonitor(granted, monitorRc)) {
+		if (ok) appbar::remove(h);
+		st = {};
+		this->mAppBarHwnd = nullptr;
+		return 0;
+	}
+
+	this->mAppBarHwnd = h;
+	auto check = appbar::checkGrantedLive(abEdge(edge), monitorRc, granted);
+	if (check.explained())
+		qCWarning(logPanel).noquote()
+		    << QString("AppBar edge %1 granted %2 px inside the monitor edge: that space is Windows' taskbar, "
+		               "hidden by Desktop Studio but still holding its app bar (not auto-hide). The runtime "
+		               "switches it to auto-hide in exclusive mode; until then this bar stacks above it.")
+		           .arg(int(edge))
+		           .arg(check.gap);
+	else if (check.gap > 0)
+		qCInfo(logPanel) << "AppBar edge" << int(edge) << "offset" << check.gap << "px by other app bars"
+		                 << "(hidden Desktop Studio taskbar:" << check.hiddenTaskbar << "px)";
+	st.active = true;
+	st.edge = int(edge);
+	st.thickness = thickness;
+	st.monitor = monitorRect;
+	st.granted = granted;
+	int rawOffset = 0;
+	int monitorExtent = 0;
+	switch (edge) {
+	case Qt::TopEdge:
+		rawOffset = granted.top - monitorRc.top;
+		monitorExtent = monitorRc.bottom - monitorRc.top;
+		break;
+	case Qt::BottomEdge:
+		rawOffset = monitorRc.bottom - granted.bottom;
+		monitorExtent = monitorRc.bottom - monitorRc.top;
+		break;
+	case Qt::LeftEdge:
+		rawOffset = granted.left - monitorRc.left;
+		monitorExtent = monitorRc.right - monitorRc.left;
+		break;
+	case Qt::RightEdge:
+		rawOffset = monitorRc.right - granted.right;
+		monitorExtent = monitorRc.right - monitorRc.left;
+		break;
+	}
+	const int maxOffset = std::max(0, monitorExtent - thickness);
+	st.offsetPx = std::clamp(rawOffset, 0, maxOffset);
+	// The work area moved with this bar: have this process's tiler re-read rcWork now
+	// rather than wait for Explorer's SPI_SETWORKAREA broadcast (wm/manager.cpp).
+	HWND tiler = nullptr;
+	while ((tiler = FindWindowExW(nullptr, tiler, L"DesktopStudio.QmlHost.Tiling", nullptr)) != nullptr) {
+		DWORD pid = 0;
+		GetWindowThreadProcessId(tiler, &pid);
+		if (pid == GetCurrentProcessId()) PostMessageW(tiler, WM_SETTINGCHANGE, SPI_SETWORKAREA, 0);
 	}
 	return static_cast<int>(std::lround(st.offsetPx / scale));
 }
@@ -490,10 +573,9 @@ int WinPanelWindow::reserveAppBar(Qt::Edge edge, int zone, const QRect& screenGe
 		return 0;
 	}
 
-	auto* monitor = MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST);
+	HMONITOR monitor = nullptr;
 	MONITORINFO mi {};
-	mi.cbSize = sizeof(mi);
-	GetMonitorInfoW(monitor, &mi);
+	if (!resolveTargetMonitor(this->mTrackedScreen, h, &monitor, &mi)) return 0;
 	auto monitorRect = QRect(QPoint(mi.rcMonitor.left, mi.rcMonitor.top), QPoint(mi.rcMonitor.right - 1, mi.rcMonitor.bottom - 1));
 
 	// Physical thickness: logical zone * the monitor's scale (logical screen vs physical monitor).
@@ -538,10 +620,9 @@ void WinPanelWindow::flushDebouncedAppBar() {
 	this->mPendingAppBarEdge = -1;
 	this->mPendingAppBarThickness = -1;
 
-	auto* monitor = MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST);
+	HMONITOR monitor = nullptr;
 	MONITORINFO mi {};
-	mi.cbSize = sizeof(mi);
-	GetMonitorInfoW(monitor, &mi);
+	if (!resolveTargetMonitor(this->mTrackedScreen, h, &monitor, &mi)) return;
 	auto monitorRect = QRect(QPoint(mi.rcMonitor.left, mi.rcMonitor.top), QPoint(mi.rcMonitor.right - 1, mi.rcMonitor.bottom - 1));
 	double scale = 1.0;
 	if (this->mTrackedScreen) {
@@ -560,21 +641,31 @@ void WinPanelWindow::flushDebouncedAppBar() {
 
 void WinPanelWindow::releaseAppBar() {
 	this->mAppBarDebounceTimer.stop();
+	this->mAppBarPosChangedTimer.stop();
 	this->mPendingAppBarEdge = -1;
 	this->mPendingAppBarThickness = -1;
 	if (this->window == nullptr || renderMode()) return;
-	auto* win = static_cast<WinProxiedWindow*>(this->window);
-	if (this->window->handle() != nullptr) appbar::remove(reinterpret_cast<HWND>(this->window->winId()));
-	win->appbar = {};
+	HWND removeHwnd = this->mAppBarHwnd;
+	this->mAppBarHwnd = nullptr;
+	if (!this->mDestroyingWindow) {
+		auto* win = static_cast<WinProxiedWindow*>(this->window);
+		if (this->window->handle() != nullptr) {
+			removeHwnd = reinterpret_cast<HWND>(this->window->winId());
+		}
+		win->appbar = {};
+	}
+	if (removeHwnd != nullptr) appbar::remove(removeHwnd);
 }
 
 bool WinPanelWindow::demotedForFullscreen() const {
-	if (gFullscreenMonitor == 0 || !this->effectiveAbove()) return false;
+	if (qmlhost::sessionLockEngaged()) return false;
+	if (!this->effectiveAbove()) return false;
 	auto* h = static_cast<HWND>(this->hwnd());
 	if (h == nullptr) return false;
 	// The bar's own monitor (physical coordinates, like the full-screen window's HMONITOR).
-	auto barMonitor = reinterpret_cast<quintptr>(MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST));
-	return gamemode::lowersBar(barMonitor, gFullscreenMonitor, true, reinterpret_cast<HWND>(gFullscreenWindow) == h);
+	auto* barMonitor = MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST);
+	if (!gamemode::isMonitorFullscreen(barMonitor)) return false;
+	return reinterpret_cast<HWND>(gFullscreenWindow) != h;
 }
 
 void WinPanelWindow::applyFullscreenState() {
@@ -596,7 +687,27 @@ int setFullscreenMonitor(quintptr monitor, quintptr window) {
 
 void WinPanelWindow::onAppBarPosChanged() {
 	if (this->window == nullptr) return;
-	static_cast<WinProxiedWindow*>(this->window)->appbar.monitor = QRect(); // force SETPOS again
+	this->mAppBarPosChangedTimer.start();
+}
+
+void WinPanelWindow::onAppBarPosChangedDebounced() {
+	if (this->window == nullptr || renderMode() || !this->window->isVisible()) return;
+	auto* win = static_cast<WinProxiedWindow*>(this->window);
+	if (!win->appbar.active) return;
+	auto* h = static_cast<HWND>(this->hwnd());
+	HMONITOR monitor = nullptr;
+	MONITORINFO mi {};
+	if (!resolveTargetMonitor(this->mTrackedScreen, h, &monitor, &mi)) return;
+	const auto edge = static_cast<Qt::Edge>(win->appbar.edge);
+	RECT queried {};
+	// Read-only ABM_QUERYPOS never broadcasts ABN_POSCHANGED back to sibling panels across monitors.
+	if (appbar::queryPos(abEdge(edge), mi.rcMonitor, win->appbar.thickness, &queried) &&
+	    EqualRect(&queried, &win->appbar.granted)) {
+		return;
+	}
+	const qint64 now = QDateTime::currentMSecsSinceEpoch();
+	if (now - gLastOwnAppBarCommitMs < 250 && EqualRect(&queried, &win->appbar.granted)) return;
+	win->appbar.monitor = QRect(); // granted position changed; renegotiate ABM_SETPOS once
 	this->updateDimensions();
 }
 
@@ -675,6 +786,7 @@ void WinPanelWindow::updateDimensions() {
 	auto changed = this->window->geometry() != geometry;
 	if (changed) this->window->setGeometry(geometry);
 	this->inUpdate = false;
+	if (changed) this->applyFullscreenState();
 
 	// Only tell other panels when this panel's reservation actually changed (or it moved while
 	// reserving); unconditional relayouts ping-pong between exclusive panels and starve the loop.

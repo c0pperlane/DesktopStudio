@@ -1,10 +1,13 @@
 #include "hyprland.hpp"
 
 #include <algorithm>
+#include <utility>
 
 #include <qcoreapplication.h>
 #include <qtimer.h>
 #include <qwindow.h>
+
+#include <windows.h>
 
 #include "window/proxywindow.hpp"
 #include "window/windowinterface.hpp"
@@ -19,6 +22,47 @@ namespace {
 HyprState* gState = nullptr; // NOLINT
 
 QString addr0x(quintptr h) { return "0x" + desktop::hwndAddress(h); }
+
+QVariantList reservedForMonitor(const desktop::MonitorInfo* info, bool isFake) {
+	if (isFake || !info) return QVariantList {0, 0, 0, 0};
+	struct Find {
+		QString dev;
+		MONITORINFOEXW mi {};
+		bool found = false;
+	} find {info->description};
+	EnumDisplayMonitors(
+	    nullptr, nullptr,
+	    [](HMONITOR mon, HDC, LPRECT, LPARAM raw) -> BOOL {
+		    auto* f = reinterpret_cast<Find*>(raw);
+		    MONITORINFOEXW mi {};
+		    mi.cbSize = sizeof(mi);
+		    if (GetMonitorInfoW(mon, &mi) && f->dev.compare(QString::fromWCharArray(mi.szDevice), Qt::CaseInsensitive) == 0) {
+			    f->mi = mi;
+			    f->found = true;
+			    return FALSE;
+		    }
+		    return TRUE;
+	    },
+	    reinterpret_cast<LPARAM>(&find)
+	);
+	if (!find.found) {
+		const QRect phys = info->physicalGeometry.isValid() ? info->physicalGeometry : info->geometry;
+		POINT pt {phys.center().x(), phys.center().y()};
+		if (HMONITOR mon = MonitorFromPoint(pt, MONITOR_DEFAULTTONULL)) {
+			find.mi.cbSize = sizeof(find.mi);
+			find.found = GetMonitorInfoW(mon, &find.mi) != FALSE;
+		}
+	}
+	if (!find.found) return QVariantList {0, 0, 0, 0};
+	const auto& mr = find.mi.rcMonitor;
+	const auto& wr = find.mi.rcWork;
+	return QVariantList {
+	    static_cast<int>(std::max(0L, wr.left - mr.left)),
+	    static_cast<int>(std::max(0L, wr.top - mr.top)),
+	    static_cast<int>(std::max(0L, mr.right - wr.right)),
+	    static_cast<int>(std::max(0L, mr.bottom - wr.bottom)),
+	};
+}
 } // namespace
 
 // ---- HyprlandIpcEvent ---------------------------------------------------------------------
@@ -177,27 +221,44 @@ HyprlandWorkspace* HyprState::workspace(int id) const {
 
 void HyprState::syncMonitors() {
 	const auto& list = DesktopModel::instance()->monitors();
-	auto& objs = this->monitors.valueList();
-	while (objs.size() > list.size()) {
-		auto* m = objs.last();
-		this->monitors.removeAt(objs.size() - 1);
+	QList<HyprlandMonitor*> next;
+	next.reserve(list.size());
+	for (const auto& info: list) {
+		HyprlandMonitor* m = nullptr;
+		for (auto* existing: this->monitors.valueList()) {
+			if (existing->name() == info.name) {
+				m = existing;
+				break;
+			}
+		}
+		if (!m) {
+			m = new HyprlandMonitor(this);
+			m->setName(info.name);
+		}
+		const QRect phys = info.physicalGeometry.isValid() ? info.physicalGeometry : info.geometry;
+		m->setId(info.id);
+		m->setDescription(info.description);
+		m->setX(phys.x());
+		m->setY(phys.y());
+		m->setWidth(phys.width());
+		m->setHeight(phys.height());
+		m->setScale(info.scale);
+		next.append(m);
+	}
+	auto old = this->monitors.valueList();
+	this->monitors.diffUpdate(next);
+	for (auto* m: old) {
+		if (next.contains(m)) continue;
+		for (auto* t: this->toplevels.valueList()) {
+			if (t->monitor() == m) t->setMonitor(nullptr);
+		}
+		for (auto* w: this->workspaces.valueList()) {
+			if (w->monitor() == m) w->setMonitor(nullptr);
+		}
+		if (this->mFocusedMonitor == m) this->mFocusedMonitor = nullptr;
 		m->deleteLater();
 	}
-	for (qsizetype i = 0; i < list.size(); i++) {
-		HyprlandMonitor* m = nullptr;
-		bool fresh = i >= objs.size();
-		m = fresh ? new HyprlandMonitor(this) : objs[i];
-		const auto& info = list[i];
-		m->setId(info.id);
-		m->setName(info.name);
-		m->setDescription(info.description);
-		m->setX(info.geometry.x());
-		m->setY(info.geometry.y());
-		m->setWidth(info.geometry.width());
-		m->setHeight(info.geometry.height());
-		m->setScale(info.scale);
-		if (fresh) this->monitors.insertObject(m);
-	}
+	this->syncToplevels();
 }
 
 void HyprState::syncWorkspaces() {
@@ -231,8 +292,13 @@ void HyprState::syncToplevel(quintptr hwnd) {
 	auto* ws = this->workspace(wsId);
 	t->setWorkspace(ws);
 	HyprlandMonitor* mon = nullptr;
-	for (auto* m: this->monitors.valueList())
+	for (auto* m: this->monitors.valueList()) {
+		if (!info->monitor.isEmpty() && m->name() == info->monitor) {
+			mon = m;
+			break;
+		}
 		if (m->id() == info->monitorId) mon = m;
+	}
 	t->setMonitor(mon);
 	auto wsName = ws ? ws->name() : QString::number(wsId);
 	// Tiling (src/wm) knows the real floating / pseudo / fullscreen state; without it every
@@ -369,6 +435,15 @@ void HyprState::syncFocus() {
 
 	for (auto* m: this->monitors.valueList()) {
 		m->setFocused(m == focusedMon);
+		const desktop::MonitorInfo* monInfo = nullptr;
+		for (const auto& info: model->monitors()) {
+			if (info.name == m->name() || info.id == m->id()) {
+				monInfo = &info;
+				break;
+			}
+		}
+		const QRect phys = monInfo && monInfo->physicalGeometry.isValid() ? monInfo->physicalGeometry
+		                 : (monInfo ? monInfo->geometry : QRect(m->x(), m->y(), m->width(), m->height()));
 		QVariantMap ws {{"id", focusedWs ? focusedWs->id() : 0}, {"name", focusedWs ? focusedWs->name() : QString()}};
 		m->setLastIpcObject(QVariantMap {
 		    {"id", m->id()},
@@ -377,14 +452,14 @@ void HyprState::syncFocus() {
 		    {"make", ""},
 		    {"model", m->description()},
 		    {"serial", ""},
-		    {"width", m->width()},
-		    {"height", m->height()},
-		    {"refreshRate", 60.0},
-		    {"x", m->x()},
-		    {"y", m->y()},
+		    {"width", phys.width()},
+		    {"height", phys.height()},
+		    {"refreshRate", monInfo ? monInfo->refreshRate : 60.0},
+		    {"x", phys.x()},
+		    {"y", phys.y()},
 		    {"activeWorkspace", ws},
 		    {"specialWorkspace", QVariantMap {{"id", 0}, {"name", ""}}},
-		    {"reserved", QVariantList {0, 0, 0, 0}},
+		    {"reserved", reservedForMonitor(monInfo, model->isFake())},
 		    {"scale", m->scale()},
 		    {"transform", 0},
 		    {"focused", m == focusedMon},
@@ -419,8 +494,8 @@ void HyprState::syncFocus() {
 		    {"ispersistent", true},
 		});
 	}
-	for (auto* m: this->monitors.valueList()) syncMonitorView(m, focusedWs);
 	for (auto* t: this->toplevels.valueList()) t->setActivated(t == active);
+	for (auto* m: this->monitors.valueList()) syncMonitorView(m, focusedWs);
 
 	if (this->mFocusedMonitor != focusedMon) {
 		this->mFocusedMonitor = focusedMon;

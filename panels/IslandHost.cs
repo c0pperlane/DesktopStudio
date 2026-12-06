@@ -1,10 +1,13 @@
 using System;
+using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
+using System.Linq;
 using System.Threading;
 using System.Web.Script.Serialization;
 using System.Windows;
 using System.Windows.Threading;
+using Microsoft.Win32;
 using Json=System.Collections.Generic.Dictionary<string,object>;
 
 namespace DesktopStudio.Panels
@@ -12,6 +15,14 @@ namespace DesktopStudio.Panels
     internal static class IslandHost
     {
         static string AccessEvent(string path){return @"Local\DesktopStudio.Island.Access."+Program.Key(Path.GetFullPath(path));}
+
+        static string CommandMonitorArg()
+        {
+            var args=Environment.GetCommandLineArgs();
+            for(int i=1;i+1<args.Length;i++)
+                if(args[i]=="--monitor")return args[i+1];
+            return null;
+        }
 
         // A freshly registered external-location identity takes effect on the next process launch.
         internal static void RefreshAccess(string path)
@@ -34,17 +45,48 @@ namespace DesktopStudio.Panels
                 IslandPreferences.Validate(model);
                 if(!IslandPreferences.Enabled(model))return 0;
                 bool notifications=IslandPreferences.Flag(model,"notifications");
-                var app=new Application();
-                var surface=new IslandWindow(model,anchor);
-                surface.Title="Desktop Studio Dynamic Island";
+                object rawIsland,rawMonitor;
+                var island=model.TryGetValue("dynamicIsland",out rawIsland)?rawIsland as Json:null;
+                string monitorSpec=CommandMonitorArg()??(island!=null && island.TryGetValue("monitor",out rawMonitor)?Convert.ToString(rawMonitor):null);
+                if(String.IsNullOrWhiteSpace(monitorSpec))monitorSpec="primary";
+                bool allMonitors=String.Equals(monitorSpec,"all",StringComparison.OrdinalIgnoreCase);
+
+                var app=new Application{ShutdownMode=ShutdownMode.OnExplicitShutdown};
+                var windows=new Dictionary<string,IslandWindow>(StringComparer.OrdinalIgnoreCase);
                 IslandSources listeners=null;
                 int code=0;
                 bool finished=false;
                 Action<int> close=reason=>{
-                    if(surface.Dispatcher.HasShutdownStarted)return;
-                    surface.Dispatcher.BeginInvoke(DispatcherPriority.Send,(Action)delegate{
-                        if(finished)return;finished=true;code=reason;surface.Close();
+                    if(app.Dispatcher.HasShutdownStarted)return;
+                    app.Dispatcher.BeginInvoke(DispatcherPriority.Send,(Action)delegate{
+                        if(finished)return;finished=true;code=reason;
+                        foreach(var w in windows.Values.ToArray())try{w.Close();}catch(Exception){}
+                        windows.Clear();
+                        app.Shutdown();
                     });
+                };
+                string anchorDevice=anchor!=null?IslandWindow.MonitorDeviceAt((anchor.Left+anchor.Right)/2,(anchor.Top+anchor.Bottom)/2):null;
+                Action reconcile=()=>{
+                    if(finished)return;
+                    var connected=IslandWindow.ConnectedMonitors();
+                    var active=new HashSet<string>(connected.Select(m=>m.Device),StringComparer.OrdinalIgnoreCase);
+                    foreach(var key in windows.Keys.ToArray()){
+                        if(!active.Contains(key)){
+                            var w=windows[key];windows.Remove(key);
+                            try{w.Close();}catch(Exception){}
+                        }
+                    }
+                    foreach(var mon in connected){
+                        if(String.IsNullOrEmpty(mon.Device) || windows.ContainsKey(mon.Device))continue;
+                        var bar=(anchor!=null && String.Equals(mon.Device,anchorDevice,StringComparison.OrdinalIgnoreCase))?anchor:null;
+                        var w=new IslandWindow(model,bar,mon.Device){Title="Desktop Studio Dynamic Island"};
+                        windows[mon.Device]=w;
+                        w.Show();
+                    }
+                };
+                EventHandler displayChanged=delegate{
+                    if(!finished && !app.Dispatcher.HasShutdownStarted)
+                        app.Dispatcher.BeginInvoke(DispatcherPriority.Loaded,(Action)reconcile);
                 };
                 EventHandler onExit=delegate{close(0);};
                 parent.Exited+=onExit;
@@ -53,17 +95,29 @@ namespace DesktopStudio.Panels
                     parent.EnableRaisingEvents=true;
                     stopWatch=ThreadPool.RegisterWaitForSingleObject(stop,(o,t)=>close(0),null,Timeout.Infinite,true);
                     if(notifications)accessWatch=ThreadPool.RegisterWaitForSingleObject(access,(o,t)=>close(23),null,Timeout.Infinite,true);
-                    surface.Loaded+=delegate{
-                        if(listeners!=null||finished)return;
+                    if(allMonitors){
+                        SystemEvents.DisplaySettingsChanged+=displayChanged;
+                        reconcile();
+                    }else{
+                        var surface=new IslandWindow(model,anchor,monitorSpec){Title="Desktop Studio Dynamic Island"};
+                        surface.Closed+=delegate{if(!finished){finished=true;app.Shutdown();}};
+                        windows[""]=surface;
+                        surface.Show();
+                    }
+                    app.Dispatcher.BeginInvoke(DispatcherPriority.Loaded,(Action)delegate{
+                        if(listeners!=null || finished)return;
                         if(stop.WaitOne(0)||parent.HasExited){close(0);return;}
-                        listeners=new IslandSources(surface.Dispatcher,IslandPreferences.Flag(model,"volume"),
-                            IslandPreferences.Flag(model,"brightness"),notifications,surface.PresentLevel,surface.PresentNotification);
-                    };
+                        listeners=new IslandSources(app.Dispatcher,IslandPreferences.Flag(model,"volume"),
+                            IslandPreferences.Flag(model,"brightness"),notifications,
+                            (b,p,m)=>{foreach(var w in windows.Values.ToArray())w.PresentLevel(b,p,m);},
+                            (a,t,b)=>{foreach(var w in windows.Values.ToArray())w.PresentNotification(a,t,b);});
+                    });
                     if(stop.WaitOne(0)||parent.HasExited)return 0;
-                    app.Run(surface);
+                    app.Run();
                     return code;
                 }finally{
                     finished=true;
+                    if(allMonitors)SystemEvents.DisplaySettingsChanged-=displayChanged;
                     parent.Exited-=onExit;
                     if(stopWatch!=null)stopWatch.Unregister(null);
                     if(accessWatch!=null)accessWatch.Unregister(null);
