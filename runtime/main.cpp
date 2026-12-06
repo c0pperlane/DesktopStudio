@@ -16,6 +16,7 @@
 #include "widget_joins.hpp"
 #include "task_button_face.hpp"
 #include <cassert>
+#include <cstddef>
 #include <ctime>
 #include <csignal>
 #include <exception>
@@ -2424,9 +2425,18 @@ constexpr UINT_PTR GpuSettleTimer = 0x5D03;
 #ifndef DBT_DEVICEREMOVECOMPLETE
 #define DBT_DEVICEREMOVECOMPLETE 0x8004
 #endif
+#ifndef DBT_DEVTYP_VOLUME
+#define DBT_DEVTYP_VOLUME 0x00000002
+#endif
 #ifndef DBT_DEVTYP_DEVICEINTERFACE
 #define DBT_DEVTYP_DEVICEINTERFACE 0x00000005
 #endif
+struct DsDevBroadcastHdr
+{
+    DWORD dbch_size;
+    DWORD dbch_devicetype;
+    DWORD dbch_reserved;
+};
 struct DsDevBroadcastDeviceInterfaceW
 {
     DWORD dbcc_size;
@@ -2482,7 +2492,9 @@ void syncRuntimeGpuSidecar()
     const std::wstring sidecar = join(home, L"gpu-mode.json");
     bool managedPref = false;
     bool prevForceIgpu = false;
+    bool havePrevFpsCap = false;
     std::string prevMode;
+    std::string prevFpsCap = "auto";
     std::string raw;
     if (readBytes(sidecar, raw, 65536))
     {
@@ -2492,41 +2504,67 @@ void syncRuntimeGpuSidecar()
             prevMode = parsed.get("gpuMode").str();
             managedPref = parsed.get("managedGpuPref").flag(false);
             prevForceIgpu = parsed.get("forceIgpu").flag(false);
+            auto fcIt = parsed.object.find("qmlFpsCap");
+            if (fcIt != parsed.object.end())
+            {
+                havePrevFpsCap = true;
+                if (fcIt->second.kind == Value::String)
+                    prevFpsCap = fcIt->second.string;
+                else if (fcIt->second.kind == Value::Number)
+                    prevFpsCap = std::to_string(fcIt->second.integer());
+            }
         }
         catch (...)
         {
         }
     }
     const bool effectiveDgpu = (current.gpuMode == "dgpu") && !compositor.forceIgpuFallback;
-    // Update DirectX UserGpuPreferences for QmlHostCore.exe and Panels.exe when managed by Desktop Studio.
+    // Never write UserGpuPreferences for QmlHostCore.exe or Runtime.exe (both pin exact DXGI LUIDs
+    // directly and must not poison DXGI EnumAdapterByGpuPreference). Clean up stale entries cleanly.
     HKEY key = nullptr;
-    if (RegCreateKeyExW(HKEY_CURRENT_USER, L"Software\\Microsoft\\DirectX\\UserGpuPreferences", 0, nullptr, 0,
-                        KEY_QUERY_VALUE | KEY_SET_VALUE, nullptr, &key, nullptr) == ERROR_SUCCESS)
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\Microsoft\\DirectX\\UserGpuPreferences", 0,
+                      KEY_QUERY_VALUE | KEY_SET_VALUE, &key) == ERROR_SUCCESS)
     {
-        const wchar_t *desired = effectiveDgpu ? L"GpuPreference=2;" : L"GpuPreference=1;";
-        for (const auto &exe : {join(join(binDir(), L"qt"), L"QmlHostCore.exe"), join(binDir(), L"QmlHostCore.exe"),
-                                join(binDir(), L"Panels.exe")})
+        for (const auto &exe : {join(join(binDir(), L"qt"), L"QmlHostCore.exe"),
+                                join(binDir(), L"QmlHostCore.exe"),
+                                join(binDir(), L"Runtime.exe")})
         {
-            if (GetFileAttributesW(exe.c_str()) == INVALID_FILE_ATTRIBUTES)
-                continue;
             wchar_t existing[256]{};
             DWORD cb = sizeof(existing), type = 0;
             LONG q = RegQueryValueExW(key, exe.c_str(), nullptr, &type, reinterpret_cast<BYTE *>(existing), &cb);
+            if (q == ERROR_SUCCESS &&
+                (managedPref || wcscmp(existing, L"GpuPreference=1;") == 0 || wcscmp(existing, L"GpuPreference=2;") == 0))
+            {
+                RegDeleteValueW(key, exe.c_str());
+            }
+        }
+        const std::wstring panelsExe = join(binDir(), L"Panels.exe");
+        if (GetFileAttributesW(panelsExe.c_str()) != INVALID_FILE_ATTRIBUTES)
+        {
+            const wchar_t *desired = effectiveDgpu ? L"GpuPreference=2;" : L"GpuPreference=1;";
+            wchar_t existing[256]{};
+            DWORD cb = sizeof(existing), type = 0;
+            LONG q = RegQueryValueExW(key, panelsExe.c_str(), nullptr, &type, reinterpret_cast<BYTE *>(existing), &cb);
             if (q == ERROR_FILE_NOT_FOUND || managedPref || wcscmp(existing, L"GpuPreference=1;") == 0 ||
                 wcscmp(existing, L"GpuPreference=2;") == 0)
             {
-                RegSetValueExW(key, exe.c_str(), 0, REG_SZ, reinterpret_cast<const BYTE *>(desired),
+                RegSetValueExW(key, panelsExe.c_str(), 0, REG_SZ, reinterpret_cast<const BYTE *>(desired),
                                DWORD((wcslen(desired) + 1) * sizeof(wchar_t)));
                 managedPref = true;
             }
         }
         RegCloseKey(key);
     }
-    if (prevMode != current.gpuMode || prevForceIgpu != compositor.forceIgpuFallback)
+    if (prevMode != current.gpuMode || prevForceIgpu != compositor.forceIgpuFallback ||
+        !havePrevFpsCap || prevFpsCap != current.qmlFpsCap)
     {
         Value out;
         out["gpuMode"] = current.gpuMode;
         out["managedGpuPref"] = managedPref;
+        if (current.qmlFpsCap == "auto")
+            out["qmlFpsCap"] = "auto";
+        else
+            out["qmlFpsCap"] = double(std::stoi(current.qmlFpsCap));
         if (compositor.forceIgpuFallback)
             out["forceIgpu"] = true;
         writeAtomic(sidecar, json::dump(out), false);
@@ -4919,19 +4957,73 @@ LRESULT CALLBACK controlProc(HWND w, UINT msg, WPARAM wp, LPARAM lp)
         }
         return 0;
     case WM_DEVICECHANGE:
+    {
+        const auto *hdr = reinterpret_cast<const DsDevBroadcastHdr *>(lp);
         // A drive arrived or left: re-read free space shortly (one read for a burst of notices).
-        if(!ending && timers[TimerStorage])oneShot(TimerDriveChange,1500);
-        if(!ending){
-            if(wp==DBT_DEVICEQUERYREMOVE || wp==DBT_DEVICEREMOVEPENDING || wp==DBT_DEVICEREMOVECOMPLETE){
-                sensors.invalidateAdapters();
-                releaseDiscreteGpuNow(L"PnP display adapter remove");
-            }else if(wp==DBT_DEVICEARRIVAL || wp==DBT_DEVNODES_CHANGED){
-                sensors.invalidateAdapters();
-                if(compositor.device && !compositor.healthy())releaseDiscreteGpuNow(L"display adapter lost");
-                else SetTimer(control,GpuSettleTimer,1200,nullptr);
+        if (!ending && timers[TimerStorage] &&
+            (wp == DBT_DEVNODES_CHANGED || (hdr && hdr->dbch_devicetype == DBT_DEVTYP_VOLUME)))
+            oneShot(TimerDriveChange, 1500);
+        if (!ending)
+        {
+            if (wp == DBT_DEVICEQUERYREMOVE || wp == DBT_DEVICEREMOVEPENDING || wp == DBT_DEVICEREMOVECOMPLETE ||
+                wp == DBT_DEVICEARRIVAL)
+            {
+                if (hdr && hdr->dbch_devicetype == DBT_DEVTYP_DEVICEINTERFACE &&
+                    hdr->dbch_size >= offsetof(DsDevBroadcastDeviceInterfaceW, dbcc_name))
+                {
+                    const auto *iface = reinterpret_cast<const DsDevBroadcastDeviceInterfaceW *>(lp);
+                    if (IsEqualGUID(iface->dbcc_classguid, DisplayAdapterInterfaceGuid))
+                    {
+                        sensors.invalidateAdapters();
+                        if (wp == DBT_DEVICEARRIVAL)
+                        {
+                            if (compositor.device && !compositor.healthy())
+                                releaseDiscreteGpuNow(L"display adapter lost");
+                            else
+                                SetTimer(control, GpuSettleTimer, 1200, nullptr);
+                        }
+                        else
+                        {
+                            releaseDiscreteGpuNow(L"PnP display adapter remove");
+                        }
+                    }
+                }
+            }
+            else if (wp == DBT_DEVNODES_CHANGED)
+            {
+                static bool lastDiscreteHealthy = [] {
+                    const auto p = probeGpuAdapters();
+                    return p.haveDistinctDiscrete && canOpenAdapterLuid(p.highPerfLuid);
+                }();
+                if (compositor.device && !compositor.healthy())
+                {
+                    sensors.invalidateAdapters();
+                    lastDiscreteHealthy = false;
+                    releaseDiscreteGpuNow(L"display adapter lost");
+                }
+                else
+                {
+                    const auto p = probeGpuAdapters();
+                    const bool nowDiscreteHealthy = p.haveDistinctDiscrete && canOpenAdapterLuid(p.highPerfLuid);
+                    if (compositor.isDiscrete && !nowDiscreteHealthy)
+                    {
+                        sensors.invalidateAdapters();
+                        lastDiscreteHealthy = false;
+                        releaseDiscreteGpuNow(L"display adapter lost");
+                    }
+                    else if (nowDiscreteHealthy != lastDiscreteHealthy)
+                    {
+                        lastDiscreteHealthy = nowDiscreteHealthy;
+                        sensors.invalidateAdapters();
+                        if (!compositor.isDiscrete && current.gpuMode == "dgpu" && !compositor.forceIgpuFallback &&
+                            nowDiscreteHealthy)
+                            SetTimer(control, GpuSettleTimer, 1200, nullptr);
+                    }
+                }
             }
         }
         return TRUE;
+    }
     case WM_INPUT:
         if(keyboardInput && !ending){
             RAWINPUT input{};UINT size=sizeof(input);
@@ -5608,7 +5700,7 @@ int acceptance(const std::wstring &dir)
             auto defProf = profileFrom(R"({"version":1,"widgets":[]})");
             auto igpuProf = profileFrom(R"({"version":1,"gpuMode":"igpu","widgets":[]})");
             auto dgpuProf = profileFrom(R"({"version":1,"gpuMode":"dgpu","widgets":[]})");
-            modeValid = defProf.gpuMode == "igpu" && igpuProf.gpuMode == "igpu" && dgpuProf.gpuMode == "dgpu";
+            modeValid = defProf.gpuMode == "dgpu" && igpuProf.gpuMode == "igpu" && dgpuProf.gpuMode == "dgpu";
         }
         catch (...)
         {
@@ -5622,6 +5714,32 @@ int acceptance(const std::wstring &dir)
             modeValid &= rejected;
         }
         add("gpuModeProfileValidation", modeValid);
+
+        bool fpsCapValid = false;
+        try
+        {
+            auto defCap = profileFrom(R"({"version":1,"widgets":[]})");
+            auto autoCap = profileFrom(R"({"version":1,"qmlFpsCap":"auto","widgets":[]})");
+            auto cap0 = profileFrom(R"({"version":1,"qmlFpsCap":0,"widgets":[]})");
+            auto cap30 = profileFrom(R"({"version":1,"qmlFpsCap":30,"widgets":[]})");
+            auto cap60s = profileFrom(R"({"version":1,"qmlFpsCap":"60","widgets":[]})");
+            auto cap120 = profileFrom(R"({"version":1,"qmlFpsCap":120,"widgets":[]})");
+            fpsCapValid = defCap.qmlFpsCap == "auto" && autoCap.qmlFpsCap == "auto" && cap0.qmlFpsCap == "0" &&
+                          cap30.qmlFpsCap == "30" && cap60s.qmlFpsCap == "60" && cap120.qmlFpsCap == "120";
+        }
+        catch (...)
+        {
+            fpsCapValid = false;
+        }
+        for (const char *badCap : {R"({"version":1,"qmlFpsCap":"45","widgets":[]})",
+                                   R"({"version":1,"qmlFpsCap":45,"widgets":[]})",
+                                   R"({"version":1,"qmlFpsCap":true,"widgets":[]})"})
+        {
+            bool rejected = false;
+            try { profileFrom(badCap); } catch (const std::exception &) { rejected = true; }
+            fpsCapValid &= rejected;
+        }
+        add("qmlFpsCapProfileValidation", fpsCapValid);
 
         bool dsAnimValid = false;
         try

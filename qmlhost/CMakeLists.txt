@@ -21,6 +21,13 @@ target_link_libraries(QmlHost PRIVATE advapi32 user32 ole32 powrprof)
 target_compile_definitions(QmlHost PRIVATE UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN)
 set_target_properties(QmlHost PROPERTIES MSVC_RUNTIME_LIBRARY "MultiThreaded")
 
+# ---- elevated WM helper (/SUBSYSTEM:WINDOWS, no Qt, no console window) ------------
+add_executable(QmlHostWmHelper WIN32 src/launcher/wmhelper_main.cpp src/win/wmhelper.hpp)
+target_include_directories(QmlHostWmHelper PRIVATE src)
+target_link_libraries(QmlHostWmHelper PRIVATE advapi32 user32 ole32)
+target_compile_definitions(QmlHostWmHelper PRIVATE UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN)
+set_target_properties(QmlHostWmHelper PROPERTIES MSVC_RUNTIME_LIBRARY "MultiThreaded")
+
 # ---- variables expected by the vendored Quickshell CMake ---------------------------
 set(quickshell_VERSION "0.3.2")
 set(quickshell_VERSION_MAJOR 0)
@@ -161,5 +168,6 @@ add_subdirectory(src/commands)
 # Tiling window manager (Hyprland dwindle/master, DWM borders) for --run (shell.json "tiling").
 add_subdirectory(src/wm)
 
-# ---- Desktop Studio version resource (both exes; see cmake/version.cmake) ----------
+# ---- Desktop Studio version resource (all exes; see cmake/version.cmake) ----------
 include(cmake/version.cmake)
+qmlhost_version_resource(QmlHostWmHelper QmlHostWmHelper "Desktop Studio QML elevated WM helper")

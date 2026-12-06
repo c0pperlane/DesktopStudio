@@ -21,6 +21,8 @@
 #include <qscreen.h>
 #include <qtimer.h>
 
+#include <windows.h>
+
 #include "core/util.hpp"
 #include "window/panelinterface.hpp"
 #include "window/proxywindow.hpp"
@@ -123,13 +125,16 @@ private slots:
 	void takeKeyboardFocus();
 	void onBackingVisibleChanged();
 	void pollMask();
+	void flushDebouncedAppBar();
+	void onExplorerRestarted();
 
 private:
 	void updateScreen();
 	void updateDimensions();
 	void updateFlags();
-	void applyNativeStyle();
+	void applyNativeStyle(bool forceZOrder = false);
 	int reserveAppBar(Qt::Edge edge, int zone, const QRect& screenGeo); // logical offset
+	int commitAppBar(Qt::Edge edge, int thickness, const RECT& monitorRc, const QRect& monitorRect, double scale);
 	void releaseAppBar();
 	void restoreForeground();
 	[[nodiscard]] QScreen* trackedScreen() const { return this->mTrackedScreen; }
@@ -146,7 +151,14 @@ private:
 	QRegion inputMask;
 	bool inputMaskActive = false;
 	bool maskTransparent = false;
+	bool mNativeMaskCleared = false;
+	bool mTransparentForInput = false;
+	HWND mPinnedHwnd = nullptr;
+	HWND mLastZOrderInsert = nullptr;
 	QTimer maskTimer;
+	QTimer mAppBarDebounceTimer;
+	int mPendingAppBarEdge = -1;
+	int mPendingAppBarThickness = -1;
 	bool focusWanted = false;
 	quintptr prevForeground = 0; // foreign window that had the keyboard before we took it
 

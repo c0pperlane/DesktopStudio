@@ -35,10 +35,25 @@ namespace DesktopStudio
             "Runs Desktop Studio and QML compute on your discrete GPU independently while the Windows desktop stays on the iGPU. " +
             "When unplugging the charger or switching Smart iGPU Mode, Desktop Studio releases the dGPU and transfers to the iGPU automatically without closing or breaking processes.";
 
+        internal const string FpsKey = "qmlFpsCap";
+        internal const string FpsAuto = "auto";
+        internal static readonly string[] FpsValues = { FpsAuto, "60", "30", "120", "0" };
+        internal static readonly string[] FpsLabels =
+        {
+            "Auto (60 FPS on dGPU)",
+            "60 FPS",
+            "30 FPS",
+            "120 FPS",
+            "Display refresh"
+        };
+        internal const string FpsControlName = "QML frame rate";
+        internal const string FpsExplanation =
+            "Caps QML rendering frame rate. Auto caps at 60 FPS on a discrete GPU and uses your display refresh rate on integrated graphics.";
+
         internal static string Mode(Json layout)
         {
-            string v = layout == null ? "" : Format.S(layout, Key, Igpu);
-            return v == Dgpu ? Dgpu : Igpu;
+            string v = layout == null ? "" : Format.S(layout, Key, Dgpu);
+            return v == Igpu ? Igpu : Dgpu;
         }
 
         internal static int ModeIndex(Json layout)
@@ -54,13 +69,55 @@ namespace DesktopStudio
             else throw new FormatException("gpuMode must be igpu or dgpu.");
         }
 
+        internal static string QmlFpsCap(Json layout)
+        {
+            if (layout == null || !layout.ContainsKey(FpsKey)) return FpsAuto;
+            object raw = layout[FpsKey];
+            string s = raw as string;
+            if (s == null && raw is int)
+                s = ((int)raw).ToString(System.Globalization.CultureInfo.InvariantCulture);
+            if (s != null && Array.IndexOf(FpsValues, s) >= 0) return s;
+            return FpsAuto;
+        }
+
+        internal static int QmlFpsCapIndex(Json layout)
+        {
+            int idx = Array.IndexOf(FpsValues, QmlFpsCap(layout));
+            return idx >= 0 ? idx : 0;
+        }
+
+        internal static void SetQmlFpsCap(Json layout, string value)
+        {
+            if (layout == null) return;
+            if (value == null || value == FpsAuto)
+            {
+                layout.Remove(FpsKey);
+                return;
+            }
+            if (Array.IndexOf(FpsValues, value) < 0)
+                throw new FormatException("qmlFpsCap must be auto, 60, 30, 120, or 0.");
+            layout[FpsKey] = value;
+        }
+
         internal static void Validate(Json layout)
         {
-            if (layout == null || !layout.ContainsKey(Key)) return;
-            object raw = layout[Key];
-            string s = raw as string;
-            if (s == null || (s != Igpu && s != Dgpu))
-                throw new FormatException("gpuMode must be igpu or dgpu.");
+            if (layout == null) return;
+            if (layout.ContainsKey(Key))
+            {
+                object raw = layout[Key];
+                string s = raw as string;
+                if (s == null || (s != Igpu && s != Dgpu))
+                    throw new FormatException("gpuMode must be igpu or dgpu.");
+            }
+            if (layout.ContainsKey(FpsKey))
+            {
+                object rawFps = layout[FpsKey];
+                string fps = rawFps as string;
+                if (fps == null && rawFps is int)
+                    fps = ((int)rawFps).ToString(System.Globalization.CultureInfo.InvariantCulture);
+                if (fps == null || Array.IndexOf(FpsValues, fps) < 0)
+                    throw new FormatException("qmlFpsCap must be auto, 60, 30, 120, or 0.");
+            }
         }
 
         internal static string SidecarPathFor(string profilePath)
@@ -76,34 +133,55 @@ namespace DesktopStudio
             try
             {
                 string file = SidecarPathFor(profilePath);
-                if (!File.Exists(file)) return Igpu;
+                if (!File.Exists(file)) return Dgpu;
                 var obj = new JavaScriptSerializer().DeserializeObject(Format.ReadShared(file)) as Json;
-                string m = obj == null ? "" : Format.S(obj, Key, Igpu);
-                return m == Dgpu ? Dgpu : Igpu;
+                string m = obj == null ? "" : Format.S(obj, Key, Dgpu);
+                return m == Igpu ? Igpu : Dgpu;
             }
             catch (Exception)
             {
-                return Igpu;
+                return Dgpu;
+            }
+        }
+
+        internal static string ReadSidecarQmlFpsCap(string profilePath)
+        {
+            try
+            {
+                string file = SidecarPathFor(profilePath);
+                if (!File.Exists(file)) return FpsAuto;
+                var obj = new JavaScriptSerializer().DeserializeObject(Format.ReadShared(file)) as Json;
+                return QmlFpsCap(obj);
+            }
+            catch (Exception)
+            {
+                return FpsAuto;
             }
         }
 
         internal static void SyncSidecar(string profilePath, Json layout, bool testMode)
         {
             string mode = Mode(layout);
+            string qmlFpsCap = QmlFpsCap(layout);
             string sidecar = SidecarPathFor(profilePath);
             bool managedPref = false;
+            bool forceIgpu = false;
             try
             {
                 if (File.Exists(sidecar))
                 {
                     var prev = new JavaScriptSerializer().DeserializeObject(Format.ReadShared(sidecar)) as Json;
-                    if (prev != null) managedPref = Format.B(prev, "managedGpuPref", false);
+                    if (prev != null)
+                    {
+                        managedPref = Format.B(prev, "managedGpuPref", false);
+                        forceIgpu = Format.B(prev, "forceIgpu", false);
+                    }
                 }
             }
             catch (Exception) { }
 
             if (!testMode)
-                managedPref = ApplyWindowsGpuPreferences(mode == Dgpu, managedPref);
+                managedPref = ApplyWindowsGpuPreferences(managedPref);
 
             try
             {
@@ -112,9 +190,11 @@ namespace DesktopStudio
                 var doc = new Json
                 {
                     { Key, mode },
+                    { FpsKey, qmlFpsCap },
                     { "managedGpuPref", managedPref },
                     { "updatedUtc", DateTime.UtcNow.ToString("o") }
                 };
+                if (forceIgpu) doc["forceIgpu"] = true;
                 string json = new JavaScriptSerializer().Serialize(doc) + "\n";
                 string tmp = Path.Combine(dir, ".gpu-mode-" + Guid.NewGuid().ToString("N") + ".tmp");
                 try
@@ -131,40 +211,39 @@ namespace DesktopStudio
             catch (Exception) { }
         }
 
-        // Updates HKCU\Software\Microsoft\DirectX\UserGpuPreferences for QmlHostCore.exe and Panels.exe
-        // when managed by Desktop Studio, while keeping Studio.exe on power-saving iGPU so OEM GPU
-        // mode switchers never close the Studio editor window.
-        static bool ApplyWindowsGpuPreferences(bool preferDgpu, bool alreadyManaged)
+        // Keeps Studio.exe on power-saving iGPU so OEM GPU mode switchers never close the editor,
+        // and deletes any previously managed QmlHostCore.exe / Runtime.exe entries from
+        // HKCU\Software\Microsoft\DirectX\UserGpuPreferences so DXGI EnumAdapterByGpuPreference
+        // stays unpoisoned.
+        static bool ApplyWindowsGpuPreferences(bool alreadyManaged)
         {
             try
             {
                 string baseDir = AppDomain.CurrentDomain.BaseDirectory;
-                string[] computeBins =
+                string[] cleanupBins =
                 {
                     Path.Combine(baseDir, "qt", "QmlHostCore.exe"),
                     Path.Combine(baseDir, "QmlHostCore.exe"),
+                    Path.Combine(baseDir, "Runtime.exe"),
                     Path.Combine(baseDir, "Panels.exe")
                 };
                 string studioBin = Path.Combine(baseDir, "Studio.exe");
                 using (var key = Registry.CurrentUser.CreateSubKey(@"Software\Microsoft\DirectX\UserGpuPreferences"))
                 {
                     if (key == null) return alreadyManaged;
-                    bool wroteAny = alreadyManaged;
-                    string desired = preferDgpu ? "GpuPreference=2;" : "GpuPreference=1;";
-                    foreach (string exe in computeBins)
+                    foreach (string exe in cleanupBins)
                     {
-                        if (!File.Exists(exe)) continue;
                         string existing = key.GetValue(exe) as string;
-                        // Respect a manual Windows Settings entry unless Desktop Studio wrote it or it matches stock GpuPreference=1;/2;.
-                        if (existing == null || alreadyManaged || existing == "GpuPreference=1;" || existing == "GpuPreference=2;")
-                        {
-                            key.SetValue(exe, desired, RegistryValueKind.String);
-                            wroteAny = true;
-                        }
+                        if (existing != null && (alreadyManaged || existing == "GpuPreference=1;" || existing == "GpuPreference=2;"))
+                            key.DeleteValue(exe, false);
                     }
-                    if (File.Exists(studioBin) && key.GetValue(studioBin) == null)
-                        key.SetValue(studioBin, "GpuPreference=1;", RegistryValueKind.String);
-                    return wroteAny;
+                    if (File.Exists(studioBin))
+                    {
+                        string studioExisting = key.GetValue(studioBin) as string;
+                        if (studioExisting == null || studioExisting == "GpuPreference=2;")
+                            key.SetValue(studioBin, "GpuPreference=1;", RegistryValueKind.String);
+                    }
+                    return false;
                 }
             }
             catch (Exception)
@@ -235,8 +314,10 @@ namespace DesktopStudio
                     return result;
 
                 IntPtr vtbl = Marshal.ReadIntPtr(factory);
-                Luid minLuid = new Luid();
+                DxgiAdapterDesc1 minDesc = new DxgiAdapterDesc1();
+                DxgiAdapterDesc1 highDesc = new DxgiAdapterDesc1();
                 bool haveMin = false;
+                bool haveHigh = false;
 
                 if (hasF6)
                 {
@@ -246,27 +327,20 @@ namespace DesktopStudio
                     var enumByPref = (EnumAdapterByGpuPreferenceDelegate)Marshal.GetDelegateForFunctionPointer(
                         Marshal.ReadIntPtr(vtbl, 29 * IntPtr.Size), typeof(EnumAdapterByGpuPreferenceDelegate));
 
-                    DxgiAdapterDesc1 minDesc;
-                    if (TryReadPreferred(factory, enumByPref, ref iidAdapter1, DxgiGpuPreferenceMinimumPower, out minDesc))
-                    {
-                        result.IntegratedName = (minDesc.Description ?? "").Trim();
-                        minLuid = minDesc.AdapterLuid;
-                        haveMin = true;
-                    }
+                    haveMin = TryReadPreferred(factory, enumByPref, ref iidAdapter1, DxgiGpuPreferenceMinimumPower, out minDesc);
+                    haveHigh = TryReadPreferred(factory, enumByPref, ref iidAdapter1, DxgiGpuPreferenceHighPerformance, out highDesc);
 
-                    DxgiAdapterDesc1 highDesc;
-                    if (TryReadPreferred(factory, enumByPref, ref iidAdapter1, DxgiGpuPreferenceHighPerformance, out highDesc))
+                    if (haveMin)
+                        result.IntegratedName = (minDesc.Description ?? "").Trim();
+                    if (haveHigh && (!haveMin || !highDesc.AdapterLuid.Same(minDesc.AdapterLuid)))
                     {
-                        if (!haveMin || !highDesc.AdapterLuid.Same(minLuid))
-                        {
-                            result.DiscreteName = (highDesc.Description ?? "").Trim();
-                            result.HasDiscrete = result.DiscreteName.Length > 0;
-                        }
+                        result.DiscreteName = (highDesc.Description ?? "").Trim();
+                        result.HasDiscrete = result.DiscreteName.Length > 0;
                     }
                 }
 
-                // Also scan EnumAdapters1 (slot 12 on IDXGIFactory1) in case a second hardware GPU is present
-                // or IDXGIFactory6 wasn't available.
+                // Scan EnumAdapters1 (slot 12 on IDXGIFactory1) to discover all hardware adapters.
+                var hwAdapters = new List<DxgiAdapterDesc1>();
                 var enumAdapters1 = (EnumAdapters1Delegate)Marshal.GetDelegateForFunctionPointer(
                     Marshal.ReadIntPtr(vtbl, 12 * IntPtr.Size), typeof(EnumAdapters1Delegate));
                 for (uint i = 0; i < 16; i++)
@@ -277,24 +351,47 @@ namespace DesktopStudio
                     {
                         DxgiAdapterDesc1 d;
                         if (TryGetDesc1(adapter, out d) && (d.Flags & DxgiAdapterFlagSoftware) == 0)
-                        {
-                            string name = (d.Description ?? "").Trim();
-                            if (!haveMin)
-                            {
-                                result.IntegratedName = name;
-                                minLuid = d.AdapterLuid;
-                                haveMin = true;
-                            }
-                            else if (!result.HasDiscrete && !d.AdapterLuid.Same(minLuid))
-                            {
-                                result.DiscreteName = name;
-                                result.HasDiscrete = name.Length > 0;
-                            }
-                        }
+                            hwAdapters.Add(d);
                     }
                     finally
                     {
                         Marshal.Release(adapter);
+                    }
+                }
+
+                if (!result.HasDiscrete)
+                {
+                    if (hwAdapters.Count >= 2)
+                    {
+                        // DedicatedVideoMemory fallback when minPower and highPerf return identical LUIDs
+                        // (e.g. Studio.exe pinned to iGPU or driver policy overrides) across >= 2 hardware adapters.
+                        DxgiAdapterDesc1 low = hwAdapters[0];
+                        DxgiAdapterDesc1 high = hwAdapters[0];
+                        for (int i = 1; i < hwAdapters.Count; i++)
+                        {
+                            if (VramBytes(hwAdapters[i]) < VramBytes(low))
+                                low = hwAdapters[i];
+                        }
+                        bool foundHigh = false;
+                        for (int i = 0; i < hwAdapters.Count; i++)
+                        {
+                            if (hwAdapters[i].AdapterLuid.Same(low.AdapterLuid)) continue;
+                            if (!foundHigh || VramBytes(hwAdapters[i]) > VramBytes(high))
+                            {
+                                high = hwAdapters[i];
+                                foundHigh = true;
+                            }
+                        }
+                        result.IntegratedName = (low.Description ?? "").Trim();
+                        if (foundHigh)
+                        {
+                            result.DiscreteName = (high.Description ?? "").Trim();
+                            result.HasDiscrete = result.DiscreteName.Length > 0;
+                        }
+                    }
+                    else if (hwAdapters.Count == 1 && result.IntegratedName.Length == 0)
+                    {
+                        result.IntegratedName = (hwAdapters[0].Description ?? "").Trim();
                     }
                 }
             }
@@ -307,6 +404,13 @@ namespace DesktopStudio
             cachedInventory = result;
             cachedInventoryAt = DateTime.UtcNow;
             return result;
+        }
+
+        static ulong VramBytes(DxgiAdapterDesc1 d)
+        {
+            return IntPtr.Size == 8
+                ? unchecked((ulong)d.DedicatedVideoMemory.ToInt64())
+                : unchecked((uint)d.DedicatedVideoMemory.ToInt32());
         }
 
         static bool TryReadPreferred(IntPtr factory, EnumAdapterByGpuPreferenceDelegate fn, ref Guid iidAdapter1, int pref, out DxgiAdapterDesc1 desc)

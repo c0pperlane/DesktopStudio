@@ -298,12 +298,23 @@ inline std::wstring envVar(const wchar_t* name) {
 	return n > 0 && n < 1024 ? std::wstring(buf, n) : std::wstring();
 }
 
-// %ProgramFiles%\DesktopStudio\QmlHostWmHelper\QmlHost.exe (the 64-bit Program Files).
-inline std::wstring installedHelperPath() {
+inline std::wstring installedHelperDir() {
 	auto pf = envVar(L"ProgramW6432");
 	if (pf.empty()) pf = envVar(L"ProgramFiles");
 	if (pf.empty()) return {};
-	return pf + L"\\DesktopStudio\\QmlHostWmHelper\\QmlHost.exe";
+	return pf + L"\\DesktopStudio\\QmlHostWmHelper";
+}
+
+// %ProgramFiles%\DesktopStudio\QmlHostWmHelper\QmlHostWmHelper.exe (the 64-bit Program Files).
+inline std::wstring installedHelperPath() {
+	auto dir = installedHelperDir();
+	return dir.empty() ? std::wstring() : dir + L"\\QmlHostWmHelper.exe";
+}
+
+// Legacy pre-split helper copy (%ProgramFiles%\DesktopStudio\QmlHostWmHelper\QmlHost.exe).
+inline std::wstring legacyInstalledHelperPath() {
+	auto dir = installedHelperDir();
+	return dir.empty() ? std::wstring() : dir + L"\\QmlHost.exe";
 }
 
 inline std::wstring moduleDir() {
@@ -579,7 +590,13 @@ inline int install(const std::wstring& expectUser) {
 	CreateDirectoryW(destDir.c_str(), nullptr);
 	std::wstring self(32768, L'\0');
 	self.resize(GetModuleFileNameW(nullptr, self.data(), static_cast<DWORD>(self.size())));
-	if (normalizePath(self) != normalizePath(dest) && !CopyFileW(self.c_str(), dest.c_str(), FALSE)) return 8;
+	auto src = dir + L"\\QmlHostWmHelper.exe";
+	if (!fileExists(src)) src = self;
+	if (normalizePath(src) != normalizePath(dest) && !CopyFileW(src.c_str(), dest.c_str(), FALSE)) return 8;
+	auto legacy = legacyInstalledHelperPath();
+	if (!legacy.empty() && fileExists(legacy)) {
+		if (!DeleteFileW(legacy.c_str())) MoveFileExW(legacy.c_str(), nullptr, MOVEFILE_DELAY_UNTIL_REBOOT);
+	}
 	wchar_t tmp[MAX_PATH + 1];
 	GetTempPathW(MAX_PATH, tmp);
 	std::wstring xmlPath = std::wstring(tmp) + L"qmlhost-wm-helper-task-" + std::to_wstring(GetCurrentProcessId()) + L".xml";
@@ -600,11 +617,15 @@ inline int install(const std::wstring& expectUser) {
 inline int uninstall() {
 	if (!selfElevated()) return 3;
 	runHidden(schtasksExe(), L"/Delete /TN \"" + std::wstring(kTaskName) + L"\" /F");
+	auto deleteCopy = [](const std::wstring& p) {
+		if (!p.empty() && fileExists(p)) {
+			if (!DeleteFileW(p.c_str())) MoveFileExW(p.c_str(), nullptr, MOVEFILE_DELAY_UNTIL_REBOOT);
+		}
+	};
 	auto dest = installedHelperPath();
-	if (!dest.empty() && fileExists(dest)) {
-		if (!DeleteFileW(dest.c_str())) MoveFileExW(dest.c_str(), nullptr, MOVEFILE_DELAY_UNTIL_REBOOT);
-		RemoveDirectoryW(dest.substr(0, dest.find_last_of(L'\\')).c_str());
-	}
+	deleteCopy(dest);
+	deleteCopy(legacyInstalledHelperPath());
+	if (!dest.empty()) RemoveDirectoryW(dest.substr(0, dest.find_last_of(L'\\')).c_str());
 	return 0;
 }
 

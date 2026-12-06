@@ -2,14 +2,17 @@
 #include "perf.hpp"
 
 #include <atomic>
+#include <cstddef>
 #include <memory>
 
 #include <qcoreapplication.h>
 #include <qdir.h>
 #include <qelapsedtimer.h>
+#include <qevent.h>
 #include <qeventloop.h>
 #include <qfile.h>
 #include <qfileinfo.h>
+#include <qfilesystemwatcher.h>
 #include <qguiapplication.h>
 #include <qhash.h>
 #include <qjsonarray.h>
@@ -21,6 +24,7 @@
 #include <qset.h>
 #include <qqmllist.h>
 #include <qqmlproperty.h>
+#include <qquickgraphicsdevice.h>
 #include <qquickitem.h>
 #include <qquickwindow.h>
 #include <qregularexpression.h>
@@ -53,6 +57,7 @@
 
 #include "gamemode.hpp"
 #include "hostcommon.hpp"
+#include "status.hpp"
 #include "modules/support/idlestate.hpp"
 #include "modules/support/sessionlock.hpp"
 #include "window/proxywindow.hpp"
@@ -130,6 +135,18 @@ bool windowShown(const QWindow* w) {
 	return windowWanted(w) && !(w->windowStates() & Qt::WindowMinimized) && !idle::windowSuppressed(w);
 }
 
+using WindowShownCache = QHash<const QWindow*, bool>;
+
+bool windowShownCached(const QWindow* w, WindowShownCache* cache) {
+	if (w == nullptr) return false;
+	if (cache == nullptr) return windowShown(w);
+	auto it = cache->constFind(w);
+	if (it != cache->constEnd()) return it.value();
+	const bool v = windowShown(w);
+	cache->insert(w, v);
+	return v;
+}
+
 // ---------------------------------------------------------------------------- governor
 
 QQuickAbstractAnimationPrivate* animPriv(QQuickAbstractAnimation* a) {
@@ -203,9 +220,9 @@ bool cppProperty(const QObject* o, const QString& name) {
 }
 
 // The item cannot be seen, for a reason the animation itself does not control.
-bool hiddenNotBy(const QQuickItem* item, const Analysis& an) {
+bool hiddenNotBy(const QQuickItem* item, const Analysis& an, WindowShownCache* cache = nullptr) {
 	if (item == nullptr) return true;
-	if (!windowShown(item->window())) return true;
+	if (!windowShownCached(item->window(), cache)) return true;
 	for (const QQuickItem* x = item; x != nullptr; x = x->parentItem()) {
 		auto* d = QQuickItemPrivate::get(const_cast<QQuickItem*>(x));
 		if (!d->explicitVisible && !an.touches(x, QStringLiteral("visible"))) return true;
@@ -214,7 +231,7 @@ bool hiddenNotBy(const QQuickItem* item, const Analysis& an) {
 	return false;
 }
 
-bool pausable(const QQuickItem* host, const Analysis& an) {
+bool pausable(const QQuickItem* host, const Analysis& an, WindowShownCache* cache = nullptr) {
 	if (!an.ok) return false;
 	for (const auto& [o, props]: an.targets) {
 		if (o == nullptr) return false;
@@ -222,9 +239,9 @@ bool pausable(const QQuickItem* host, const Analysis& an) {
 		if (item == nullptr) return false; // non-visual target: its value may be read anywhere
 		for (const auto& p: props)
 			if (!cppProperty(item, p)) return false;
-		if (!hiddenNotBy(item, an)) return false;
+		if (!hiddenNotBy(item, an, cache)) return false;
 	}
-	return hiddenNotBy(host, an);
+	return hiddenNotBy(host, an, cache);
 }
 
 bool hasBinding(QObject* o, const char* prop) {
@@ -243,6 +260,7 @@ public:
 	};
 
 	Governor() {
+		this->resumeClock.start();
 		this->timer.setInterval(2000);
 		this->timer.setTimerType(Qt::CoarseTimer);
 		QObject::connect(&this->timer, &QTimer::timeout, this, [this] { this->tick(); });
@@ -278,8 +296,9 @@ public:
 		return static_cast<int>(this->entries.size());
 	}
 
-	// window == nullptr: every entry.
+	// window == nullptr: every entry. Computes windowSuppressed(w) at most once per window.
 	void resumeCheck(QQuickWindow* window) {
+		WindowShownCache shownCache;
 		for (auto it = this->entries.begin(); it != this->entries.end();) {
 			auto& e = it.value();
 			if (e.anim == nullptr) {
@@ -290,7 +309,7 @@ public:
 				++it;
 				continue;
 			}
-			if (this->stillPaused(e)) {
+			if (this->stillPaused(e, &shownCache)) {
 				++it;
 				continue;
 			}
@@ -299,21 +318,21 @@ public:
 	}
 
 	// false: the entry is done (resumed, restarted elsewhere, or no longer ours).
-	bool stillPaused(Entry& e) {
+	bool stillPaused(Entry& e, WindowShownCache* shownCache) {
 		if (e.kind == Job) {
 			auto* a = static_cast<QQuickAbstractAnimation*>(e.anim.data());
 			auto* d = animPriv(a);
 			if (d->animationInstance != e.job || e.job == nullptr) return false;
 			if (e.job->state() != QAbstractAnimationJob::Paused) return false;
 			if (!d->running) return false;
-			if (pausable(e.host, e.an)) return true;
+			if (pausable(e.host, e.an, shownCache)) return true;
 			if (!d->paused) e.job->resume();
 			qCDebug(logPerf) << "governor: resumed" << describe(a);
 			return false;
 		}
 		if (!e.anim->property("paused").toBool()) return false;
 		Analysis none;
-		if (hiddenNotBy(e.host, none)) return true;
+		if (hiddenNotBy(e.host, none, shownCache)) return true;
 		e.anim->setProperty("paused", false);
 		qCDebug(logPerf) << "governor: resumed" << describe(e.anim);
 		return false;
@@ -365,10 +384,19 @@ public:
 	void hook(QQuickWindow* w) {
 		if (this->hooked.contains(w)) return;
 		this->hooked.insert(w);
-		QObject::connect(w, &QObject::destroyed, this, [this, w] { this->hooked.remove(w); });
-		// Every frame of this window (GUI thread): resume what became visible.
+		this->lastResumeCheckMs.insert(w, -1);
+		QObject::connect(w, &QObject::destroyed, this, [this, w] {
+			this->hooked.remove(w);
+			this->lastResumeCheckMs.remove(w);
+		});
+		// Every frame of this window (GUI thread): resume what became visible (throttled to <= 4 Hz per window).
 		QObject::connect(w, &QQuickWindow::afterAnimating, this, [this, w] {
-			if (!this->entries.isEmpty()) this->resumeCheck(w);
+			if (this->entries.isEmpty()) return;
+			const qint64 nowMs = this->resumeClock.elapsed();
+			auto& lastMs = this->lastResumeCheckMs[w];
+			if (lastMs >= 0 && nowMs - lastMs < 250) return;
+			lastMs = nowMs;
+			this->resumeCheck(w);
 		});
 		QObject::connect(w, &QWindow::visibleChanged, this, [this, w] {
 			if (!this->entries.isEmpty()) this->resumeCheck(w);
@@ -377,6 +405,8 @@ public:
 
 	QHash<QObject*, Entry> entries;
 	QSet<QQuickWindow*> hooked;
+	QHash<QQuickWindow*, qint64> lastResumeCheckMs;
+	QElapsedTimer resumeClock;
 	QTimer timer;
 	int ticks = 0;
 	qint64 lastScanUs = 0;
@@ -505,6 +535,7 @@ class CappedAnimationDriver: public QAnimationDriver {
 public:
 	explicit CappedAnimationDriver(int fps) {
 		this->clock.start();
+		this->timer.setSingleShot(true);
 		this->timer.setTimerType(Qt::PreciseTimer);
 		QObject::connect(&this->timer, &QTimer::timeout, this, [this] {
 			this->advance();
@@ -512,18 +543,22 @@ public:
 			// Only endless decorative loops running (no transition): the slower rate.
 			auto* ut = QUnifiedTimer::instance(false);
 			auto running = ut != nullptr ? ut->runningAnimationCount() : 0;
-			bool decor = this->decoFps > 0 && this->decoFps < this->fps && gGovernor != nullptr && running > 0
-			             && running <= gGovernor->decorative;
-			this->decorNow = decor;
-			auto interval = qMax(1, 1000 / (decor ? this->decoFps : this->fps));
-			if (interval != this->timer.interval()) this->timer.setInterval(interval);
+			this->decorNow = this->decoFps > 0 && this->decoFps < this->fps && gGovernor != nullptr && running > 0
+			                 && running <= gGovernor->decorative;
+			const int activeFps = (this->decorNow && this->decoFps > 0 && this->decoFps < this->fps) ? this->decoFps : this->fps;
+			this->nextTickUs += 1000000LL / qMax(1, activeFps);
+			this->scheduleNext();
 		});
 		this->setFps(fps, fps);
 	}
 	void setFps(int fps, int decoFps) {
 		this->fps = qMax(1, fps);
 		this->decoFps = qMin(decoFps, this->fps);
-		this->timer.setInterval(qMax(1, 1000 / this->fps));
+		if (this->isRunning() && this->clock.isValid()) {
+			const int activeFps = (this->decorNow && this->decoFps > 0 && this->decoFps < this->fps) ? this->decoFps : this->fps;
+			this->nextTickUs = (this->clock.nsecsElapsed() / 1000) + (1000000LL / qMax(1, activeFps));
+			this->scheduleNext();
+		}
 	}
 	[[nodiscard]] int currentFps() const { return this->fps; }
 	[[nodiscard]] int currentDecoFps() const { return this->decoFps; }
@@ -537,8 +572,9 @@ public:
 protected:
 	void start() override {
 		this->clock.start();
+		this->nextTickUs = 1000000LL / qMax(1, this->fps);
 		QAnimationDriver::start();
-		this->timer.start();
+		this->scheduleNext();
 	}
 	void stop() override {
 		this->timer.stop();
@@ -546,13 +582,26 @@ protected:
 	}
 
 private:
+	void scheduleNext() {
+		if (!this->isRunning() || !this->clock.isValid()) return;
+		const int activeFps = (this->decorNow && this->decoFps > 0 && this->decoFps < this->fps) ? this->decoFps : this->fps;
+		const qint64 stepUs = 1000000LL / qMax(1, activeFps);
+		const qint64 nowUs = this->clock.nsecsElapsed() / 1000;
+		if (this->nextTickUs <= nowUs - stepUs) this->nextTickUs = nowUs + stepUs;
+		const qint64 remUs = this->nextTickUs - nowUs;
+		const int waitMs = qMax(1, static_cast<int>((remUs + 500) / 1000));
+		this->timer.start(waitMs);
+	}
+
 	QElapsedTimer clock;
 	QTimer timer;
+	qint64 nextTickUs = 0;
 	int fps = 60;
 	int decoFps = 30;
 };
 
 CappedAnimationDriver* gDriver = nullptr;
+bool gDriverInstalled = false;
 
 // The animation tick alone does not cap frames: a change under a layer (layer.enabled,
 // MultiEffect, ShaderEffectSource) asks for a second frame right after the first one, which Qt's
@@ -562,6 +611,9 @@ CappedAnimationDriver* gDriver = nullptr;
 class FramePacer: public QObject {
 public:
 	FramePacer() { this->clock.start(); }
+
+	void noteInput() { this->lastInput.restart(); }
+	[[nodiscard]] bool isInteracting() const { return this->lastInput.isValid() && this->lastInput.elapsed() < 500; }
 
 	bool eventFilter(QObject* o, QEvent* e) override {
 		switch (e->type()) {
@@ -574,33 +626,47 @@ public:
 		case QEvent::KeyRelease:
 		case QEvent::TouchBegin:
 		case QEvent::TouchUpdate:
-			if (o->isWindowType()) this->lastInput = this->clock.elapsed();
+			if (o->isWindowType()) this->lastInput.restart();
 			return false;
 		default: return false;
 		}
 		auto* w = qobject_cast<QQuickWindow*>(o);
-		if (w == nullptr || gDriver == nullptr) return false;
-		auto now = this->clock.elapsed();
-		bool interacting = now - this->lastInput < 500;
-		int fps = gDriver->decorNow && !interacting ? gDriver->currentDecoFps() : gDriver->currentFps();
-		qint64 interval = 1000 / qMax(1, fps);
+		if (w == nullptr || gDriver == nullptr || !gDriverInstalled) return false;
+		const qint64 now = this->clock.elapsed();
+		const bool interacting = this->isInteracting();
 		auto it = this->last.find(w);
+		if (interacting) {
+			if (it == this->last.end()) {
+				this->last.insert(w, now);
+				QObject::connect(w, &QObject::destroyed, this, [this, w] {
+					this->last.remove(w);
+					this->pending.remove(w);
+				});
+			} else {
+				it.value() = now;
+			}
+			return false;
+		}
+		int fps = gDriver->decorNow ? gDriver->currentDecoFps() : gDriver->currentFps();
+		qint64 interval = 1000 / qMax(1, fps);
 		if (it == this->last.end()) {
-			it = this->last.insert(w, -interval);
+			it = this->last.insert(w, now - interval);
 			QObject::connect(w, &QObject::destroyed, this, [this, w] {
 				this->last.remove(w);
 				this->pending.remove(w);
 			});
 		}
-		// 2 ms slack: timers and vblank delivery are not exact.
-		if (now - it.value() >= interval - 2) {
+		// 4 ms slack: timers and vblank delivery are not exact; never drop CappedAnimationDriver frames.
+		const int minMs = qMax(1, static_cast<int>(interval) - 4);
+		if (now - it.value() >= minMs) {
 			it.value() = now;
 			return false;
 		}
 		if (!this->pending.contains(w)) {
 			this->pending.insert(w);
 			QPointer<QQuickWindow> pw(w);
-			QTimer::singleShot(static_cast<int>(interval - (now - it.value())), Qt::PreciseTimer, this, [this, pw, w] {
+			const int delayMs = qMax(1, static_cast<int>(interval - (now - it.value())));
+			QTimer::singleShot(delayMs, Qt::PreciseTimer, this, [this, pw, w] {
 				this->pending.remove(w);
 				if (pw) pw->requestUpdate();
 			});
@@ -608,14 +674,20 @@ public:
 		return true;
 	}
 
+	QElapsedTimer lastInput;
+
 private:
 	QElapsedTimer clock;
-	qint64 lastInput = -100000;
 	QHash<QQuickWindow*, qint64> last;
 	QSet<QQuickWindow*> pending;
 };
+FramePacer* gFramePacer = nullptr;
 int gFpsSetting = -1;  // QMLHOST_MAX_FPS; -1 = automatic
+int gConfigFpsCap = -1; // gpu-mode.json "qmlFpsCap"; -1 = "auto"
 int gDecoSetting = -1; // QMLHOST_DECOR_FPS; -1 = automatic (the cap; 20 with battery saver)
+int gActiveCapFps = -1;
+bool gActiveDiscrete = false;
+bool gVerifiedDiscrete = false;
 
 // Windows Battery Saver / Energy Saver (SystemStatusFlag bit 0). Only then are animations reduced.
 bool batterySaverOn() {
@@ -636,34 +708,51 @@ int refreshRate() {
 	return 60;
 }
 
-// Automatic: 60 fps (or the panel's rate when lower), on AC and on battery alike; 30 only with
-// Windows Battery Saver / Energy Saver on. Animations always play in full (same duration).
 int wantedFps(QString* why) {
-	if (gFpsSetting >= 0) {
-		if (why) *why = QString("QMLHOST_MAX_FPS=%1").arg(gFpsSetting);
-		return gFpsSetting;
+	return computeWantedFps(gFpsSetting, gConfigFpsCap, refreshRate(), batterySaverOn(), gActiveDiscrete, why);
+}
+
+void applyFrameCap(int fps, const QString& why, bool logAlways = false) {
+	const int clamped = fps <= 0 ? 0 : fps;
+	if (clamped == 0) {
+		const bool changed = gDriverInstalled || gActiveCapFps != 0;
+		if (gDriver != nullptr && gDriverInstalled) {
+			gDriver->uninstall();
+			gDriverInstalled = false;
+			if (auto* loop = QSGRenderLoop::instance()) {
+				if (auto* own = loop->animationDriver(); own != nullptr && own != gDriver) own->install();
+			}
+		}
+		gActiveCapFps = 0;
+		StatusWriter::setFpsCap(0);
+		if (changed || logAlways)
+			qCInfo(logPerf).noquote() << "animation frame cap off (" + why + "): animations advance every vsync";
+		return;
 	}
-	SYSTEM_POWER_STATUS ps {};
-	bool ok = GetSystemPowerStatus(&ps) != FALSE;
-	bool saver = ok && (ps.SystemStatusFlag & 1) != 0;
-	int fps = qMin(60, refreshRate());
-	if (saver) fps = qMin(fps, 30);
-	if (why) {
-		*why = QString("%1 Hz display%2%3")
-		           .arg(refreshRate())
-		           .arg(ok && ps.ACLineStatus == 0 ? ", on battery" : "")
-		           .arg(saver ? ", battery saver" : "");
+	const int dFps = decorFps(clamped);
+	if (gDriver == nullptr) gDriver = new CappedAnimationDriver(clamped);
+	const bool changed = !gDriverInstalled || clamped != gDriver->currentFps() || dFps != gDriver->currentDecoFps();
+	gDriver->setFps(clamped, dFps);
+	if (!gDriverInstalled) {
+		if (auto* loop = QSGRenderLoop::instance()) {
+			if (auto* own = loop->animationDriver(); own != nullptr && own != gDriver) own->uninstall();
+		}
+		gDriver->install();
+		gDriverInstalled = true;
 	}
-	return fps;
+	gActiveCapFps = clamped;
+	StatusWriter::setFpsCap(clamped);
+	if (changed || logAlways) {
+		qCInfo(logPerf).noquote()
+		    << QString("animation frame cap %1 fps, %2 fps for endless decorative loops (%3)").arg(clamped).arg(dFps).arg(why);
+	}
 }
 
 void updateFrameCap() {
-	if (gDriver == nullptr) return;
+	if (gActiveCapFps < 0) return;
 	QString why;
 	auto fps = wantedFps(&why);
-	if (fps <= 0 || (fps == gDriver->currentFps() && decorFps(fps) == gDriver->currentDecoFps())) return;
-	gDriver->setFps(fps, decorFps(fps));
-	qCInfo(logPerf).noquote() << QString("animation frame cap %1 fps, %2 fps for endless decorative loops (%3)").arg(fps).arg(decorFps(fps)).arg(why);
+	applyFrameCap(fps, why, false);
 }
 
 void stateChanged() {
@@ -692,9 +781,18 @@ void stateChanged() {
 #ifndef DBT_DEVICEREMOVECOMPLETE
 #define DBT_DEVICEREMOVECOMPLETE 0x8004
 #endif
+#ifndef DBT_DEVTYP_VOLUME
+#define DBT_DEVTYP_VOLUME 0x00000002
+#endif
 #ifndef DBT_DEVTYP_DEVICEINTERFACE
 #define DBT_DEVTYP_DEVICEINTERFACE 0x00000005
 #endif
+
+struct QmlHostDevBroadcastHdr {
+	DWORD dbch_size;
+	DWORD dbch_devicetype;
+	DWORD dbch_reserved;
+};
 
 struct QmlHostDevBroadcastInterfaceW {
 	DWORD dbcc_size;
@@ -707,10 +805,26 @@ struct QmlHostDevBroadcastInterfaceW {
 const GUID kDisplayAdapterGuid = {0x5b45201d, 0xf2f2, 0x4f3b, {0x85, 0xbb, 0x30, 0xff, 0x1f, 0x95, 0x35, 0x99}};
 
 struct GpuConfigState {
-	QString gpuMode = QStringLiteral("igpu");
+	QString gpuMode = QStringLiteral("dgpu");
 	bool forceIgpu = false;
 	bool managedGpuPref = false;
+	int qmlFpsCap = -1; // -1 = "auto", >= 0 = explicit cap (0 = uncapped/vsync)
 };
+
+int parseQmlFpsCap(const QJsonValue& v) {
+	if (v.isDouble()) {
+		const int n = qRound(v.toDouble(-1));
+		return n >= 0 ? n : -1;
+	}
+	if (v.isString()) {
+		const auto s = v.toString().trimmed().toLower();
+		if (s.isEmpty() || s == QStringLiteral("auto")) return -1;
+		bool ok = false;
+		const int n = s.toInt(&ok);
+		return (ok && n >= 0) ? n : -1;
+	}
+	return -1;
+}
 
 QString gpuCooldownPath() {
 	auto id = qEnvironmentVariable("QMLHOST_SHELL_ID", QStringLiteral("global"));
@@ -752,9 +866,10 @@ GpuConfigState readGpuConfig() {
 		QFile f(sidecar);
 		if (f.open(QFile::ReadOnly)) {
 			auto o = QJsonDocument::fromJson(f.readAll()).object();
-			if (o.value(QStringLiteral("gpuMode")).toString() == QStringLiteral("dgpu")) st.gpuMode = QStringLiteral("dgpu");
+			if (o.value(QStringLiteral("gpuMode")).toString() == QStringLiteral("igpu")) st.gpuMode = QStringLiteral("igpu");
 			st.forceIgpu = o.value(QStringLiteral("forceIgpu")).toBool(false);
 			st.managedGpuPref = o.value(QStringLiteral("managedGpuPref")).toBool(false);
+			st.qmlFpsCap = parseQmlFpsCap(o.value(QStringLiteral("qmlFpsCap")));
 			return st;
 		}
 	}
@@ -765,7 +880,8 @@ GpuConfigState readGpuConfig() {
 			QFile lf(QDir::fromNativeSeparators(local) + QStringLiteral("/DesktopStudio/layout.json"));
 			if (lf.open(QFile::ReadOnly)) {
 				auto o = QJsonDocument::fromJson(lf.readAll()).object();
-				if (o.value(QStringLiteral("gpuMode")).toString() == QStringLiteral("dgpu")) st.gpuMode = QStringLiteral("dgpu");
+				if (o.value(QStringLiteral("gpuMode")).toString() == QStringLiteral("igpu")) st.gpuMode = QStringLiteral("igpu");
+				st.qmlFpsCap = parseQmlFpsCap(o.value(QStringLiteral("qmlFpsCap")));
 			}
 		}
 	}
@@ -776,20 +892,9 @@ bool sameLuid(const LUID& a, const LUID& b) {
 	return a.LowPart == b.LowPart && a.HighPart == b.HighPart;
 }
 
-struct DxgiProbeResult {
-	int minIdx = -1;
-	int highIdx = -1;
-	LUID minLuid {};
-	LUID highLuid {};
-	QString minName;
-	QString highName;
-	bool haveDistinctDiscrete = false;
-};
-
 DxgiProbeResult probeDxgiAdapters(IDXGIFactory6* f6) {
-	DxgiProbeResult r;
-	if (f6 == nullptr) return r;
-	auto findByPref = [&](DXGI_GPU_PREFERENCE pref, LUID& outLuid, QString& outName, bool& ok) {
+	if (f6 == nullptr) return {};
+	auto findByPref = [&](DXGI_GPU_PREFERENCE pref, quint32& outLow, qint32& outHigh, bool& ok) {
 		ok = false;
 		for (UINT i = 0; i < 8; ++i) {
 			IDXGIAdapter1* a = nullptr;
@@ -799,38 +904,36 @@ DxgiProbeResult probeDxgiAdapters(IDXGIFactory6* f6) {
 			bool hw = SUCCEEDED(a->GetDesc1(&d)) && !(d.Flags & DXGI_ADAPTER_FLAG_SOFTWARE);
 			a->Release();
 			if (hw) {
-				outLuid = d.AdapterLuid;
-				outName = QString::fromWCharArray(d.Description);
+				outLow = d.AdapterLuid.LowPart;
+				outHigh = d.AdapterLuid.HighPart;
 				ok = true;
 				break;
 			}
 		}
 	};
-	bool haveMin = false;
-	bool haveHigh = false;
-	findByPref(DXGI_GPU_PREFERENCE_MINIMUM_POWER, r.minLuid, r.minName, haveMin);
-	findByPref(DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE, r.highLuid, r.highName, haveHigh);
+	bool havePrefMin = false;
+	bool havePrefHigh = false;
+	quint32 prefMinLow = 0, prefHighLow = 0;
+	qint32 prefMinHigh = 0, prefHighHigh = 0;
+	findByPref(DXGI_GPU_PREFERENCE_MINIMUM_POWER, prefMinLow, prefMinHigh, havePrefMin);
+	findByPref(DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE, prefHighLow, prefHighHigh, havePrefHigh);
 
+	QList<AdapterDesc> hwAdapters;
 	IDXGIAdapter1* a = nullptr;
 	for (UINT i = 0; f6->EnumAdapters1(i, &a) != DXGI_ERROR_NOT_FOUND; ++i) {
 		DXGI_ADAPTER_DESC1 d {};
 		bool hw = SUCCEEDED(a->GetDesc1(&d)) && !(d.Flags & DXGI_ADAPTER_FLAG_SOFTWARE);
 		a->Release();
 		if (!hw) continue;
-		if (!haveMin) {
-			r.minLuid = d.AdapterLuid;
-			r.minName = QString::fromWCharArray(d.Description);
-			haveMin = true;
-		} else if ((!haveHigh || sameLuid(r.highLuid, r.minLuid)) && !sameLuid(d.AdapterLuid, r.minLuid)) {
-			r.highLuid = d.AdapterLuid;
-			r.highName = QString::fromWCharArray(d.Description);
-			haveHigh = true;
-		}
-		if (haveMin && r.minIdx < 0 && sameLuid(d.AdapterLuid, r.minLuid)) r.minIdx = static_cast<int>(i);
-		if (haveHigh && r.highIdx < 0 && sameLuid(d.AdapterLuid, r.highLuid)) r.highIdx = static_cast<int>(i);
+		hwAdapters.append({
+		    static_cast<int>(i),
+		    d.AdapterLuid.LowPart,
+		    d.AdapterLuid.HighPart,
+		    QString::fromWCharArray(d.Description),
+		    static_cast<quint64>(d.DedicatedVideoMemory),
+		});
 	}
-	r.haveDistinctDiscrete = haveMin && haveHigh && r.minIdx >= 0 && r.highIdx >= 0 && !sameLuid(r.minLuid, r.highLuid);
-	return r;
+	return classifyAdapters(hwAdapters, havePrefMin, prefMinLow, prefMinHigh, havePrefHigh, prefHighLow, prefHighHigh);
 }
 
 bool canOpenAdapterIndex(IDXGIFactory6* f6, int index) {
@@ -860,14 +963,46 @@ bool currentAcPower() {
 	return !GetSystemPowerStatus(&ps) || ps.ACLineStatus != 0;
 }
 
-QString gBootGpuMode = QStringLiteral("igpu");
+QString gBootGpuMode = QStringLiteral("dgpu");
 bool gBootForceIgpu = false;
 bool gHasExplicitGpuEnv = false;
-bool gActiveDiscrete = false;
+bool gLastDiscretePresent = false;
+LUID gSelectedLuid {};
+bool gHaveSelectedLuid = false;
+LUID gProbedHighLuid {};
+bool gHaveProbedDistinctDiscrete = false;
 std::atomic<bool> gGpuHandoffRequested {false};
 std::atomic<bool> gOnAcPower {true};
 HWND gStateHwnd = nullptr;
 HDEVNOTIFY gGpuDevNotify = nullptr;
+
+void onD3d11AdapterVerified(const QString& actualName, LUID actualLuid) {
+	static LUID lastLoggedLuid {};
+	static bool haveLogged = false;
+	const bool discrete = gHaveProbedDistinctDiscrete && sameLuid(actualLuid, gProbedHighLuid);
+	gVerifiedDiscrete = discrete;
+	gActiveDiscrete = discrete;
+	if (!haveLogged || !sameLuid(lastLoggedLuid, actualLuid)) {
+		haveLogged = true;
+		lastLoggedLuid = actualLuid;
+		qCInfo(logPerf).noquote()
+		    << QString("D3D11 scenegraph verified adapter \"%1\" (luid 0x%2_0x%3, discrete=%4)")
+		           .arg(actualName)
+		           .arg(static_cast<quint32>(actualLuid.HighPart), 8, 16, QChar('0'))
+		           .arg(actualLuid.LowPart, 8, 16, QChar('0'))
+		           .arg(discrete ? QStringLiteral("true") : QStringLiteral("false"));
+		if (gHaveSelectedLuid && !sameLuid(actualLuid, gSelectedLuid)) {
+			qCWarning(logPerf).noquote()
+			    << QString("D3D11 adapter mismatch: expected luid 0x%1_0x%2, got 0x%3_0x%4")
+			           .arg(static_cast<quint32>(gSelectedLuid.HighPart), 8, 16, QChar('0'))
+			           .arg(gSelectedLuid.LowPart, 8, 16, QChar('0'))
+			           .arg(static_cast<quint32>(actualLuid.HighPart), 8, 16, QChar('0'))
+			           .arg(actualLuid.LowPart, 8, 16, QChar('0'));
+		}
+	}
+	updateFrameCap();
+	StatusWriter::setGpuInfo(actualName, discrete, gActiveCapFps);
+}
 
 void requestGpuHandoff(const QString& why) {
 	if (QCoreApplication::instance() == nullptr) return;
@@ -896,11 +1031,34 @@ void scheduleDiscreteReconnectCheck(int delayMs) {
 
 LRESULT CALLBACK stateWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 	if (msg == WM_DEVICECHANGE) {
-		if (wp == DBT_DEVICEQUERYREMOVE || wp == DBT_DEVICEREMOVEPENDING || wp == DBT_DEVICEREMOVECOMPLETE) {
-			writeGpuCooldown(5500);
-			if (gActiveDiscrete) requestGpuHandoff(QStringLiteral("PnP display adapter remove"));
-		} else if (wp == DBT_DEVICEARRIVAL || wp == DBT_DEVNODES_CHANGED) {
-			scheduleDiscreteReconnectCheck(1400);
+		if (wp == DBT_DEVICEQUERYREMOVE || wp == DBT_DEVICEREMOVEPENDING || wp == DBT_DEVICEREMOVECOMPLETE ||
+		    wp == DBT_DEVICEARRIVAL) {
+			const auto* hdr = reinterpret_cast<const QmlHostDevBroadcastHdr*>(lp);
+			if (hdr == nullptr || hdr->dbch_devicetype != DBT_DEVTYP_DEVICEINTERFACE ||
+			    hdr->dbch_size < offsetof(QmlHostDevBroadcastInterfaceW, dbcc_name)) {
+				return TRUE;
+			}
+			const auto* iface = reinterpret_cast<const QmlHostDevBroadcastInterfaceW*>(lp);
+			if (!IsEqualGUID(iface->dbcc_classguid, kDisplayAdapterGuid)) {
+				return TRUE;
+			}
+			if (wp == DBT_DEVICEARRIVAL) {
+				scheduleDiscreteReconnectCheck(1400);
+			} else {
+				gLastDiscretePresent = false;
+				writeGpuCooldown(5500);
+				if (gActiveDiscrete) requestGpuHandoff(QStringLiteral("PnP display adapter remove"));
+			}
+		} else if (wp == DBT_DEVNODES_CHANGED) {
+			const bool nowDiscrete = hasHealthyDiscreteAdapter();
+			if (gActiveDiscrete && !nowDiscrete) {
+				gLastDiscretePresent = false;
+				writeGpuCooldown(5500);
+				requestGpuHandoff(QStringLiteral("display adapter lost"));
+			} else if (nowDiscrete != gLastDiscretePresent) {
+				gLastDiscretePresent = nowDiscrete;
+				if (nowDiscrete && !gActiveDiscrete) scheduleDiscreteReconnectCheck(1400);
+			}
 		}
 		return TRUE;
 	}
@@ -1022,9 +1180,15 @@ bool suppressedImpl(const QWindow* w) {
 QString selectAdapter(bool runMode) {
 	gGpuHandoffRequested.store(false);
 	gActiveDiscrete = false;
+	gVerifiedDiscrete = false;
+	gHaveSelectedLuid = false;
+	gSelectedLuid = {};
+	gHaveProbedDistinctDiscrete = false;
+	gProbedHighLuid = {};
 	gHasExplicitGpuEnv = qEnvironmentVariableIsSet("QMLHOST_GPU");
 	auto envMode = qEnvironmentVariable("QMLHOST_GPU").trimmed().toLower();
 	auto cfg = readGpuConfig();
+	gConfigFpsCap = cfg.qmlFpsCap;
 	bool forceIgpuOnce = qEnvironmentVariable("QMLHOST_FORCE_IGPU_ONCE") == QStringLiteral("1");
 	gBootGpuMode = cfg.gpuMode;
 	gBootForceIgpu = cfg.forceIgpu || forceIgpuOnce || hasActiveGpuCooldown();
@@ -1041,6 +1205,9 @@ QString selectAdapter(bool runMode) {
 	bool numeric = false;
 	int wantIndex = gHasExplicitGpuEnv ? envMode.toInt(&numeric) : -1;
 	auto probe = probeDxgiAdapters(f6);
+	gHaveProbedDistinctDiscrete = probe.haveDistinctDiscrete;
+	gProbedHighLuid = LUID {static_cast<DWORD>(probe.highLuidLow), static_cast<LONG>(probe.highLuidHigh)};
+	gLastDiscretePresent = probe.haveDistinctDiscrete && canOpenAdapterIndex(f6, probe.highIdx);
 
 	int chosenIdx = -1;
 	QString effectiveModeLabel;
@@ -1062,21 +1229,20 @@ QString selectAdapter(bool runMode) {
 		}
 	}
 
+	// Never write HKCU\...\UserGpuPreferences for QmlHostCore.exe; clean up any stale managed/stock
+	// entry so Windows never poisons DXGI EnumAdapterByGpuPreference.
 	if (runMode && !qEnvironmentVariableIsSet("QMLHOST_NO_GPU_PREF")) {
-		// Settings > Display > Graphics: an explicit custom choice by the user wins; stock GpuPreference=1;/2; follows gpuMode.
 		wchar_t exe[MAX_PATH] {};
 		GetModuleFileNameW(nullptr, exe, MAX_PATH);
 		HKEY key = nullptr;
-		if (RegCreateKeyExW(HKEY_CURRENT_USER, L"Software\\Microsoft\\DirectX\\UserGpuPreferences", 0, nullptr, 0,
-		                    KEY_QUERY_VALUE | KEY_SET_VALUE, nullptr, &key, nullptr) == ERROR_SUCCESS) {
+		if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\Microsoft\\DirectX\\UserGpuPreferences", 0,
+		                  KEY_QUERY_VALUE | KEY_SET_VALUE, &key) == ERROR_SUCCESS) {
 			wchar_t existing[256] {};
 			DWORD cb = sizeof(existing), type = 0;
 			LONG q = RegQueryValueExW(key, exe, nullptr, &type, reinterpret_cast<BYTE*>(existing), &cb);
-			if (q == ERROR_FILE_NOT_FOUND || cfg.managedGpuPref || wcscmp(existing, L"GpuPreference=1;") == 0 ||
-			    wcscmp(existing, L"GpuPreference=2;") == 0) {
-				const wchar_t* v = gActiveDiscrete ? L"GpuPreference=2;" : L"GpuPreference=1;";
-				RegSetValueExW(key, exe, 0, REG_SZ, reinterpret_cast<const BYTE*>(v),
-				               static_cast<DWORD>((wcslen(v) + 1) * sizeof(wchar_t)));
+			if (q == ERROR_SUCCESS &&
+			    (cfg.managedGpuPref || wcscmp(existing, L"GpuPreference=1;") == 0 || wcscmp(existing, L"GpuPreference=2;") == 0)) {
+				RegDeleteValueW(key, exe);
 			}
 			RegCloseKey(key);
 		}
@@ -1090,6 +1256,9 @@ QString selectAdapter(bool runMode) {
 			bool hw = SUCCEEDED(a->GetDesc1(&d)) && !(d.Flags & DXGI_ADAPTER_FLAG_SOFTWARE);
 			a->Release();
 			if (hw) {
+				gSelectedLuid = d.AdapterLuid;
+				gHaveSelectedLuid = true;
+				if (probe.haveDistinctDiscrete && sameLuid(d.AdapterLuid, gProbedHighLuid)) gActiveDiscrete = true;
 				qputenv("QT_D3D_ADAPTER_INDEX", QByteArray::number(chosenIdx));
 				result = QString("GPU: adapter %1 \"%2\" (luid 0x%3_0x%4, QMLHOST_GPU=%5, gpuMode=%6%7)")
 				             .arg(chosenIdx)
@@ -1112,14 +1281,44 @@ class SceneGraphErrorWatcher: public QObject {
 public:
 	explicit SceneGraphErrorWatcher(QObject* parent = nullptr): QObject(parent) {}
 	bool eventFilter(QObject* watched, QEvent* event) override {
-		if (event->type() == QEvent::PlatformSurface) {
-			if (auto* qw = qobject_cast<QQuickWindow*>(watched); qw != nullptr && !this->hooked.contains(qw)) {
-				this->hooked.insert(qw);
-				QObject::connect(qw, &QObject::destroyed, this, [this, qw] { this->hooked.remove(qw); });
-				QObject::connect(qw, &QQuickWindow::sceneGraphError, this, [](QQuickWindow::SceneGraphError, const QString& msg) {
-					if (gActiveDiscrete) writeGpuCooldown(5500);
-					requestGpuHandoff(QStringLiteral("sceneGraphError: ") + msg);
-				});
+		const auto type = event->type();
+		if (type == QEvent::PlatformSurface || type == QEvent::Show) {
+			if (auto* qw = qobject_cast<QQuickWindow*>(watched); qw != nullptr) {
+				if (type == QEvent::Show ||
+				    static_cast<QPlatformSurfaceEvent*>(event)->surfaceEventType() == QPlatformSurfaceEvent::SurfaceCreated) {
+					if (gHaveSelectedLuid && !qw->isSceneGraphInitialized() && qw->graphicsDevice().isNull()) {
+						qw->setGraphicsDevice(QQuickGraphicsDevice::fromAdapter(gSelectedLuid.LowPart, gSelectedLuid.HighPart));
+					}
+					if (!this->hooked.contains(qw)) {
+						this->hooked.insert(qw);
+						QObject::connect(qw, &QObject::destroyed, this, [this, qw] { this->hooked.remove(qw); });
+						QObject::connect(qw, &QQuickWindow::sceneGraphError, this, [](QQuickWindow::SceneGraphError, const QString& msg) {
+							if (gActiveDiscrete) writeGpuCooldown(5500);
+							requestGpuHandoff(QStringLiteral("sceneGraphError: ") + msg);
+						});
+						QObject::connect(qw, &QQuickWindow::sceneGraphInitialized, qw, [qw] {
+							auto* ri = qw->rendererInterface();
+							if (ri == nullptr || ri->graphicsApi() != QSGRendererInterface::Direct3D11) return;
+							auto* dev = static_cast<ID3D11Device*>(ri->getResource(qw, QSGRendererInterface::DeviceResource));
+							if (dev == nullptr) return;
+							IDXGIDevice* dxgiDev = nullptr;
+							if (FAILED(dev->QueryInterface(__uuidof(IDXGIDevice), reinterpret_cast<void**>(&dxgiDev))) || dxgiDev == nullptr) return;
+							IDXGIAdapter* adapter = nullptr;
+							if (SUCCEEDED(dxgiDev->GetAdapter(&adapter)) && adapter != nullptr) {
+								DXGI_ADAPTER_DESC desc {};
+								if (SUCCEEDED(adapter->GetDesc(&desc))) {
+									const QString actualName = QString::fromWCharArray(desc.Description);
+									const LUID actualLuid = desc.AdapterLuid;
+									QMetaObject::invokeMethod(QCoreApplication::instance(), [actualName, actualLuid] {
+										onD3d11AdapterVerified(actualName, actualLuid);
+									}, Qt::QueuedConnection);
+								}
+								adapter->Release();
+							}
+							dxgiDev->Release();
+						}, Qt::DirectConnection);
+					}
+				}
 			}
 		}
 		return false;
@@ -1129,49 +1328,76 @@ private:
 	QSet<QQuickWindow*> hooked;
 };
 
+void reconcileGpuConfig() {
+	if (gGpuHandoffRequested.load()) return;
+	auto cfg = readGpuConfig();
+	if (cfg.qmlFpsCap != gConfigFpsCap) {
+		gConfigFpsCap = cfg.qmlFpsCap;
+		updateFrameCap();
+	}
+	if (gHasExplicitGpuEnv) return;
+	const bool cooldown = hasActiveGpuCooldown();
+	const bool nowForce = cfg.forceIgpu || cooldown;
+	if (cfg.gpuMode != gBootGpuMode) {
+		requestGpuHandoff(QStringLiteral("gpuMode changed to ") + cfg.gpuMode);
+		return;
+	}
+	if (nowForce && !gBootForceIgpu && gActiveDiscrete) {
+		requestGpuHandoff(QStringLiteral("temporary iGPU fallback active"));
+		return;
+	}
+	if (!nowForce && gBootForceIgpu) {
+		gBootForceIgpu = false; // Check once when cooldown clears; subsequent reconnects are event-driven.
+		if (cfg.gpuMode == QStringLiteral("dgpu") && !gActiveDiscrete && hasHealthyDiscreteAdapter()) {
+			requestGpuHandoff(QStringLiteral("cooldown ended with discrete GPU online"));
+		}
+	}
+}
+
 void installGpuWatch() {
 	if (QCoreApplication::instance() == nullptr) return;
 	installStateWindow();
 	QCoreApplication::instance()->installEventFilter(new SceneGraphErrorWatcher(QCoreApplication::instance()));
 
+	// Watch gpu-mode.json / %LOCALAPPDATA%\DesktopStudio via QFileSystemWatcher (+ 3s fallback)
+	// instead of polling JSON from disk every 500ms.
+	const auto sidecar = defaultGpuStateFilePath();
+	if (!sidecar.isEmpty()) {
+		auto* watcher = new QFileSystemWatcher(QCoreApplication::instance());
+		const QString dirPath = QFileInfo(sidecar).absolutePath();
+		if (QFileInfo::exists(dirPath)) watcher->addPath(dirPath);
+		if (QFileInfo::exists(sidecar)) watcher->addPath(sidecar);
+		auto onFsChanged = [watcher, sidecar]() {
+			if (QFileInfo::exists(sidecar) && !watcher->files().contains(sidecar)) watcher->addPath(sidecar);
+			reconcileGpuConfig();
+		};
+		QObject::connect(watcher, &QFileSystemWatcher::fileChanged, QCoreApplication::instance(), onFsChanged);
+		QObject::connect(watcher, &QFileSystemWatcher::directoryChanged, QCoreApplication::instance(), onFsChanged);
+	}
+
+	auto* cfgFallbackTimer = new QTimer(QCoreApplication::instance());
+	cfgFallbackTimer->setInterval(3000);
+	cfgFallbackTimer->setTimerType(Qt::CoarseTimer);
+	QObject::connect(cfgFallbackTimer, &QTimer::timeout, [] { reconcileGpuConfig(); });
+	cfgFallbackTimer->start();
+
 	auto* watchTimer = new QTimer(QCoreApplication::instance());
-	watchTimer->setInterval(500);
+	watchTimer->setInterval(1000);
 	watchTimer->setTimerType(Qt::CoarseTimer);
 	QObject::connect(watchTimer, &QTimer::timeout, [] {
 		if (gGpuHandoffRequested.load()) return;
 
-		// 1. Check active QQuickWindow D3D11 devices for DXGI_ERROR_DEVICE_REMOVED / RESET.
+		// Check active QQuickWindow D3D11 devices for DXGI_ERROR_DEVICE_REMOVED / RESET.
 		for (auto* w: QGuiApplication::allWindows()) {
 			auto* qw = qobject_cast<QQuickWindow*>(w);
 			if (qw == nullptr || !qw->isVisible()) continue;
-			if (auto* ri = qw->rendererInterface()) {
+			if (auto* ri = qw->rendererInterface(); ri != nullptr && ri->graphicsApi() == QSGRendererInterface::Direct3D11) {
 				auto* dev = static_cast<ID3D11Device*>(ri->getResource(qw, QSGRendererInterface::DeviceResource));
 				if (dev != nullptr && dev->GetDeviceRemovedReason() != S_OK) {
 					if (gActiveDiscrete) writeGpuCooldown(5500);
 					requestGpuHandoff(QStringLiteral("D3D11 device removed"));
 					return;
 				}
-			}
-		}
-
-		// 2. Follow live gpu-mode.json / cooldown transitions unless QMLHOST_GPU was pinned explicitly.
-		if (gHasExplicitGpuEnv) return;
-		auto cfg = readGpuConfig();
-		bool cooldown = hasActiveGpuCooldown();
-		bool nowForce = cfg.forceIgpu || cooldown;
-		if (cfg.gpuMode != gBootGpuMode) {
-			requestGpuHandoff(QStringLiteral("gpuMode changed to ") + cfg.gpuMode);
-			return;
-		}
-		if (nowForce && !gBootForceIgpu && gActiveDiscrete) {
-			requestGpuHandoff(QStringLiteral("temporary iGPU fallback active"));
-			return;
-		}
-		if (!nowForce && gBootForceIgpu) {
-			gBootForceIgpu = false; // Check once when cooldown clears; subsequent reconnects are event-driven.
-			if (cfg.gpuMode == QStringLiteral("dgpu") && !gActiveDiscrete && hasHealthyDiscreteAdapter()) {
-				requestGpuHandoff(QStringLiteral("cooldown ended with discrete GPU online"));
-				return;
 			}
 		}
 	});
@@ -1192,33 +1418,125 @@ void suppressionChanged() { stateChanged(); }
 
 int governorPausedCount() { return gGovernor != nullptr ? static_cast<int>(gGovernor->entries.size()) : 0; }
 
+void noteUserInput() {
+	if (gFramePacer != nullptr) gFramePacer->noteInput();
+}
+
+DxgiProbeResult classifyAdapters(
+    const QList<AdapterDesc>& hwAdapters,
+    bool havePrefMin,
+    quint32 prefMinLow,
+    qint32 prefMinHigh,
+    bool havePrefHigh,
+    quint32 prefHighLow,
+    qint32 prefHighHigh) {
+	DxgiProbeResult r;
+	if (hwAdapters.isEmpty()) return r;
+
+	auto assignMin = [&](const AdapterDesc& a) {
+		r.minIdx = a.index;
+		r.minLuidLow = a.luidLow;
+		r.minLuidHigh = a.luidHigh;
+		r.minName = a.name;
+	};
+	auto assignHigh = [&](const AdapterDesc& a) {
+		r.highIdx = a.index;
+		r.highLuidLow = a.luidLow;
+		r.highLuidHigh = a.luidHigh;
+		r.highName = a.name;
+	};
+
+	if (hwAdapters.size() == 1) {
+		assignMin(hwAdapters[0]);
+		assignHigh(hwAdapters[0]);
+		r.haveDistinctDiscrete = false;
+		return r;
+	}
+
+	auto findByLuid = [&](quint32 low, qint32 high) -> const AdapterDesc* {
+		for (const auto& a: hwAdapters) {
+			if (a.luidLow == low && a.luidHigh == high) return &a;
+		}
+		return nullptr;
+	};
+
+	const AdapterDesc* prefMin = havePrefMin ? findByLuid(prefMinLow, prefMinHigh) : nullptr;
+	const AdapterDesc* prefHigh = havePrefHigh ? findByLuid(prefHighLow, prefHighHigh) : nullptr;
+	const bool prefsDistinct = prefMin != nullptr && prefHigh != nullptr &&
+	                           (prefMin->luidLow != prefHigh->luidLow || prefMin->luidHigh != prefHigh->luidHigh);
+
+	if (prefsDistinct) {
+		assignMin(*prefMin);
+		assignHigh(*prefHigh);
+		r.haveDistinctDiscrete = true;
+		return r;
+	}
+
+	// UserGpuPreferences poisoning (both preferences return identical LUID) or missing/failed DXGI 1.6 query:
+	// fall back to DedicatedVideoMemory ranking across all hardware adapters.
+	const AdapterDesc* minAd = &hwAdapters[0];
+	const AdapterDesc* maxAd = &hwAdapters[0];
+	for (int k = 1; k < hwAdapters.size(); ++k) {
+		if (hwAdapters[k].dedicatedVram < minAd->dedicatedVram) minAd = &hwAdapters[k];
+		if (hwAdapters[k].dedicatedVram >= maxAd->dedicatedVram) maxAd = &hwAdapters[k];
+	}
+	assignMin(*minAd);
+	assignHigh(*maxAd);
+	r.haveDistinctDiscrete = (r.minIdx >= 0 && r.highIdx >= 0 && (r.minLuidLow != r.highLuidLow || r.minLuidHigh != r.highLuidHigh));
+	return r;
+}
+
+int computeWantedFps(
+    int envFps,
+    int cfgFpsCap,
+    int panelRefresh,
+    bool batterySaver,
+    bool activeDiscrete,
+    QString* why) {
+	if (envFps >= 0) {
+		if (why) *why = QString("QMLHOST_MAX_FPS=%1").arg(envFps);
+		return envFps;
+	}
+	if (cfgFpsCap >= 0) {
+		if (cfgFpsCap == 0) {
+			if (why) *why = QStringLiteral("qmlFpsCap=0 (uncapped)");
+			return 0;
+		}
+		const int capped = qBound(1, cfgFpsCap, 240);
+		if (why) *why = QString("qmlFpsCap=%1").arg(capped);
+		return capped;
+	}
+	const int hz = qMax(1, panelRefresh);
+	int fps = qMin(60, hz);
+	if (batterySaver) fps = qMin(fps, 30);
+	if (why) {
+		*why = QString("%1 Hz display, %2%3")
+		           .arg(hz)
+		           .arg(activeDiscrete ? QStringLiteral("dGPU") : QStringLiteral("iGPU"))
+		           .arg(batterySaver ? QStringLiteral(", battery saver") : QString());
+	}
+	return fps;
+}
+
 void installRun(int reportSeconds) {
 	if (!qEnvironmentVariableIsSet("QMLHOST_NO_IDLE_SUPPRESS")) idle::setSuppressionProvider(suppressedImpl);
 	installStateWindow();
 	// Frame cap (QMLHOST_MAX_FPS: 0 = every vsync, as Qt does by default).
 	if (qEnvironmentVariableIsSet("QMLHOST_MAX_FPS")) gFpsSetting = qEnvironmentVariableIntValue("QMLHOST_MAX_FPS");
 	if (qEnvironmentVariableIsSet("QMLHOST_DECOR_FPS")) gDecoSetting = qEnvironmentVariableIntValue("QMLHOST_DECOR_FPS");
+	gConfigFpsCap = readGpuConfig().qmlFpsCap;
+	if (!qEnvironmentVariableIsSet("QMLHOST_NO_FRAME_PACER") && gFramePacer == nullptr) {
+		gFramePacer = new FramePacer();
+		QCoreApplication::instance()->installEventFilter(gFramePacer);
+	}
 	{
 		QString why;
-		auto fps = wantedFps(&why);
-		if (fps > 0) {
-			gDriver = new CappedAnimationDriver(fps);
-			gDriver->setFps(fps, decorFps(fps));
-			// The threaded render loop installs its own (vsync) driver when it is created; create
-			// it now and take its place (QUnifiedTimer keeps only one driver).
-			if (auto* loop = QSGRenderLoop::instance()) {
-				if (auto* own = loop->findChild<QAnimationDriver*>()) own->uninstall();
-			}
-			gDriver->install();
-			if (!qEnvironmentVariableIsSet("QMLHOST_NO_FRAME_PACER")) QCoreApplication::instance()->installEventFilter(new FramePacer());
-			qCInfo(logPerf).noquote() << QString("animation frame cap %1 fps, %2 fps for endless decorative loops (%3)").arg(fps).arg(decorFps(fps)).arg(why);
-		} else {
-			qCInfo(logPerf).noquote() << "animation frame cap off (" + why + "): animations advance every vsync";
-		}
+		const int fps = wantedFps(&why);
+		applyFrameCap(fps, why, true);
 	}
 	ensureGovernor();
 	if (!qEnvironmentVariableIsSet("QMLHOST_NO_IDLE_GOVERNOR")) gGovernor->startTimer();
-	new Reporter(reportSeconds);
+	if (reportSeconds > 0 || logPerf().isDebugEnabled()) new Reporter(reportSeconds);
 	// Exclusive full-screen D3D apps and presentation mode cover our windows.
 	auto* fs = new QTimer(QCoreApplication::instance());
 	fs->setInterval(3000);
@@ -1381,6 +1699,11 @@ bool gpuAdapterCheck(QString* detail) {
 		if (f.open(QFile::WriteOnly | QFile::Truncate)) f.write(json);
 	};
 
+	QFile::remove(tmpPath);
+	qunsetenv("QT_D3D_ADAPTER_INDEX");
+	auto defLine = selectAdapter(false);
+	bool defOk = defLine.contains("gpuMode=dgpu") && qEnvironmentVariableIsSet("QT_D3D_ADAPTER_INDEX");
+
 	writeMode("{\"gpuMode\":\"igpu\"}");
 	qunsetenv("QT_D3D_ADAPTER_INDEX");
 	auto igpuLine = selectAdapter(false);
@@ -1402,8 +1725,27 @@ bool gpuAdapterCheck(QString* detail) {
 	if (hadState) qputenv("QMLHOST_GPU_STATE_FILE", oldState); else qunsetenv("QMLHOST_GPU_STATE_FILE");
 	if (hadNoPref) qputenv("QMLHOST_NO_GPU_PREF", oldNoPref); else qunsetenv("QMLHOST_NO_GPU_PREF");
 
-	if (detail) *detail = igpuLine + " | " + dgpuLine + " | " + forcedLine;
-	return igpuOk && dgpuOk && forcedOk;
+	if (detail) *detail = defLine + " | " + igpuLine + " | " + dgpuLine + " | " + forcedLine;
+	return defOk && igpuOk && dgpuOk && forcedOk;
+}
+
+bool noteUserInputCheck(QString* detail) {
+	// Safe no-op when FramePacer is not installed.
+	FramePacer* prev = gFramePacer;
+	gFramePacer = nullptr;
+	noteUserInput();
+
+	FramePacer pacer;
+	gFramePacer = &pacer;
+	const bool before = pacer.isInteracting();
+	noteUserInput();
+	const bool after = pacer.isInteracting();
+	gFramePacer = prev;
+
+	if (detail) {
+		*detail = QString("before=%1, after=%2").arg(before ? "true" : "false", after ? "true" : "false");
+	}
+	return !before && after;
 }
 
 } // namespace qmlhost::perf

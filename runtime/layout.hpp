@@ -111,7 +111,8 @@ struct Profile
     // A hovered translucent item shows a frosted (blurred) backdrop behind its highlight.
     bool highlightBlur = false;
     std::string blurMode = "auto";
-    std::string gpuMode = "igpu";
+    std::string gpuMode = "dgpu";
+    std::string qmlFpsCap = "auto";
     // Motion across the desktop: hover, lyric and panel transitions and fit-content resizing.
     bool animations = true;
     bool desktopSwitchAnimation = true;
@@ -336,6 +337,23 @@ inline Profile profileFrom(std::string bytes)
             if(gm.kind!=Value::String || (gm.string!="igpu" && gm.string!="dgpu"))
                 throw std::runtime_error("gpuMode must be igpu or dgpu");
             p.gpuMode=gm.string;
+        }
+    }
+    // QML shell animation frame cap: "auto" (60 fps default, 30 on Battery Saver) or 0, 30, 60, 120.
+    {
+        auto it=p.doc.object.find("qmlFpsCap");
+        if(it!=p.doc.object.end()){
+            const auto &fc=it->second;
+            if(fc.kind==Value::String){
+                if(fc.string!="auto" && fc.string!="0" && fc.string!="30" && fc.string!="60" && fc.string!="120")
+                    throw std::runtime_error("qmlFpsCap must be auto, 0, 30, 60 or 120");
+                p.qmlFpsCap=fc.string;
+            }else if(fc.kind==Value::Number && fc.number==std::floor(fc.number) &&
+                     (fc.number==0 || fc.number==30 || fc.number==60 || fc.number==120)){
+                p.qmlFpsCap=std::to_string(int(fc.number));
+            }else{
+                throw std::runtime_error("qmlFpsCap must be auto, 0, 30, 60 or 120");
+            }
         }
     }
     std::set<std::string> ids;

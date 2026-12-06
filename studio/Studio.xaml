@@ -1,5 +1,5 @@
 <Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml" xmlns:system="clr-namespace:System;assembly=mscorlib"
- Title="Desktop Studio" Width="1190" Height="778" MinWidth="960" MinHeight="540" WindowStartupLocation="CenterScreen"
+ Title="Desktop Studio" Width="1190" Height="778" MinWidth="960" MinHeight="540" WindowStartupLocation="CenterScreen" Topmost="True"
  Background="#111111" Foreground="#F2F2F2" FontFamily="Segoe UI Variable Text, Segoe UI" FontSize="13" UseLayoutRounding="True" SnapsToDevicePixels="True">
  <Window.Resources>
   <!-- The checkbox square; TextScale.Apply grows it with Windows text size. -->

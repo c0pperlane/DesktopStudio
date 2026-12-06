@@ -104,7 +104,7 @@ try{
     $ownBinaries=@(
         'Runtime.exe','StudioBackdrop.dll','DesktopStudioTray.dll','LidFold.exe',
         'Media.exe','ShellSettings.exe','Studio.exe','Panels.exe','Addons.exe',
-        'SafeStart.exe','QmlHost.exe','qt\QmlHostCore.exe','qt\ds-shim.exe'
+        'SafeStart.exe','QmlHost.exe','QmlHostWmHelper.exe','qt\QmlHostCore.exe','qt\ds-shim.exe'
     ) | ForEach-Object { Join-Path $bin $_ } | Where-Object { Test-Path -LiteralPath $_ }
     if($codeSignCert){Set-BuildSignature $ownBinaries}
     else{Write-Warning 'Unsigned build: pass -CodeSignThumbprint for a release. The updater accepts unsigned local builds only when they match their checksum manifest.'}

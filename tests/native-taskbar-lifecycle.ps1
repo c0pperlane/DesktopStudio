@@ -5,6 +5,10 @@ param(
 $ErrorActionPreference='Stop'
 $fixture=Join-Path ([IO.Path]::GetTempPath()) ('DesktopStudio-native-taskbar-'+[guid]::NewGuid().ToString('N'))
 [void][IO.Directory]::CreateDirectory($fixture)
+$qmlRoot=Join-Path $fixture 'qml-shells'
+[void][IO.Directory]::CreateDirectory($qmlRoot)
+$prevQmlRoot=$env:DESKTOPSTUDIO_QML_SHELLS_ROOT
+$env:DESKTOPSTUDIO_QML_SHELLS_ROOT=$qmlRoot
 try {
     foreach($name in 'Runtime.exe','Studio.exe'){Copy-Item -LiteralPath (Join-Path $Bin $name) -Destination $fixture}
     $driver=Join-Path $fixture 'NativeTaskbarTest.exe'
@@ -13,6 +17,7 @@ try {
     & $driver $fixture
     if($LASTEXITCODE){throw 'Private native taskbar lifecycle failed.'}
 } finally {
+    if($null -eq $prevQmlRoot){Remove-Item Env:\DESKTOPSTUDIO_QML_SHELLS_ROOT -ErrorAction SilentlyContinue} else {$env:DESKTOPSTUDIO_QML_SHELLS_ROOT=$prevQmlRoot}
     $p=[IO.Path]::GetFullPath($fixture)
     if([IO.Path]::GetDirectoryName($p) -ne [IO.Path]::GetTempPath().TrimEnd('\') -or [IO.Path]::GetFileName($p) -notmatch '^DesktopStudio-native-taskbar-[a-f0-9]{32}$'){throw 'Unexpected fixture path.'}
     for($i=0;$i -lt 16;$i++){

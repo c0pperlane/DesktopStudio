@@ -168,9 +168,14 @@ WinPanelWindow::WinPanelWindow(QObject* parent): ProxyWindowBase(parent) {
 
 	this->maskTimer.setInterval(33);
 	QObject::connect(&this->maskTimer, &QTimer::timeout, this, &WinPanelWindow::pollMask);
+
+	this->mAppBarDebounceTimer.setSingleShot(true);
+	this->mAppBarDebounceTimer.setInterval(150);
+	QObject::connect(&this->mAppBarDebounceTimer, &QTimer::timeout, this, &WinPanelWindow::flushDebouncedAppBar);
 }
 
 WinPanelWindow::~WinPanelWindow() {
+	this->mAppBarDebounceTimer.stop();
 	// Only release the AppBar if we still own the native window (a reload hands it over).
 	this->releaseAppBar();
 	panels().removeAll(QPointer<WinPanelWindow>(this));
@@ -178,7 +183,13 @@ WinPanelWindow::~WinPanelWindow() {
 	relayoutOthers(this);
 }
 
-ProxiedWindow* WinPanelWindow::createQQuickWindow() { return new WinProxiedWindow(this); }
+ProxiedWindow* WinPanelWindow::createQQuickWindow() {
+	this->mNativeMaskCleared = false;
+	this->mTransparentForInput = false;
+	this->mPinnedHwnd = nullptr;
+	this->mLastZOrderInsert = nullptr;
+	return new WinProxiedWindow(this);
+}
 
 void* WinPanelWindow::hwnd() const {
 	if (this->window == nullptr || renderMode() || this->window->handle() == nullptr) return nullptr;
@@ -201,13 +212,50 @@ int WinPanelWindow::effectiveLayer() const {
 void WinPanelWindow::connectWindow() {
 	this->ProxyWindowBase::connectWindow();
 
+	this->mNativeMaskCleared = false;
+	this->mTransparentForInput = this->window->flags().testFlag(Qt::WindowTransparentForInput);
+	this->mPinnedHwnd = nullptr;
+	this->mLastZOrderInsert = nullptr;
+
 	if (!panels().contains(QPointer<WinPanelWindow>(this))) panels().append(this);
 
 	QObject::connect(this->window, &QWindow::visibleChanged, this, &WinPanelWindow::onBackingVisibleChanged);
+	QObject::connect(this->window, &QObject::destroyed, this, [this] {
+		this->mNativeMaskCleared = false;
+		this->mTransparentForInput = false;
+		this->mPinnedHwnd = nullptr;
+		this->mLastZOrderInsert = nullptr;
+		this->mAppBarDebounceTimer.stop();
+		this->mPendingAppBarEdge = -1;
+		this->mPendingAppBarThickness = -1;
+	});
+	if (!renderMode()) {
+		QObject::connect(
+		    desktop::DesktopModel::instance(),
+		    &desktop::DesktopModel::explorerRestarted,
+		    this,
+		    &WinPanelWindow::onExplorerRestarted,
+		    Qt::UniqueConnection
+		);
+	}
 	this->window->setProperty("_dsRenderLayer", this->effectiveLayer());
 
 	this->updateFlags();
 	this->updateScreen();
+}
+
+void WinPanelWindow::onExplorerRestarted() {
+	this->mPinnedHwnd = nullptr;
+	this->mLastZOrderInsert = nullptr;
+	if (this->window == nullptr || renderMode() || !this->window->isVisible()) return;
+	this->applyNativeStyle(true);
+	auto mode = this->bExclusionMode.value();
+	auto zone = this->bcExclusiveZone.value();
+	auto edge = this->bcExclusionEdge.value();
+	if (mode != ExclusionMode::Ignore && zone > 0 && edge != 0) {
+		this->releaseAppBar();
+		this->updateDimensions();
+	}
 }
 
 void WinPanelWindow::updateFlags() {
@@ -219,8 +267,9 @@ void WinPanelWindow::updateFlags() {
 	wanted.setFlag(Qt::WindowStaysOnTopHint, this->effectiveAbove());
 	wanted.setFlag(Qt::WindowStaysOnBottomHint, !this->effectiveAbove());
 	wanted.setFlag(Qt::WindowDoesNotAcceptFocus, !this->effectiveFocusable());
-	if (wanted != flags) this->window->setFlags(wanted);
-	this->applyNativeStyle();
+	const bool flagsChanged = wanted != flags;
+	if (flagsChanged) this->window->setFlags(wanted);
+	this->applyNativeStyle(flagsChanged);
 
 	// keyboardFocus None -> Exclusive/OnDemand (or focusable) on a shown panel: caelestia's drawers
 	// window switches to OnDemand when the launcher opens; typing must go to it right away.
@@ -246,6 +295,7 @@ void WinPanelWindow::takeKeyboardFocus() {
 	if (!model->pinWindow(qhwnd)) {
 		model->moveWindowToCurrentDesktop(qhwnd);
 	} else {
+		this->mPinnedHwnd = h;
 		const int pws = model->workspaceOf(qhwnd);
 		if (pws > 0 && wsBefore > 0 && pws != wsBefore) model->moveWindowToCurrentDesktop(qhwnd);
 	}
@@ -286,7 +336,7 @@ void WinPanelWindow::restoreForeground() {
 	SetForegroundWindow(prev);
 }
 
-void WinPanelWindow::applyNativeStyle() {
+void WinPanelWindow::applyNativeStyle(bool forceZOrder) {
 	auto* h = static_cast<HWND>(this->hwnd());
 	if (h == nullptr) return;
 	auto ex = GetWindowLongPtrW(h, GWL_EXSTYLE);
@@ -294,18 +344,27 @@ void WinPanelWindow::applyNativeStyle() {
 	wanted &= ~static_cast<LONG_PTR>(WS_EX_APPWINDOW);
 	if (this->effectiveFocusable()) wanted &= ~static_cast<LONG_PTR>(WS_EX_NOACTIVATE);
 	else wanted |= WS_EX_NOACTIVATE;
-	if (this->maskTransparent) wanted |= WS_EX_TRANSPARENT | WS_EX_LAYERED;
-	if (wanted != ex) SetWindowLongPtrW(h, GWL_EXSTYLE, wanted);
+	if (this->maskTransparent || this->mTransparentForInput) wanted |= WS_EX_TRANSPARENT | WS_EX_LAYERED;
+	else wanted &= ~static_cast<LONG_PTR>(WS_EX_TRANSPARENT);
+	const bool styleChanged = wanted != ex;
+	if (styleChanged) SetWindowLongPtrW(h, GWL_EXSTYLE, wanted);
 
 	if (this->window->isVisible()) {
-		desktop::DesktopModel::instance()->pinWindow(reinterpret_cast<quintptr>(h));
+		if (this->mPinnedHwnd != h) {
+			if (desktop::DesktopModel::instance()->pinWindow(reinterpret_cast<quintptr>(h))) {
+				this->mPinnedHwnd = h;
+			}
+		}
 		// Game mode: below everything (HWND_BOTTOM also clears topmost), so the game is alone on top.
 		auto above = this->effectiveAbove() && !this->demotedForFullscreen();
 		auto insertAfter = above ? HWND_TOPMOST : HWND_BOTTOM;
-		if (!above && (GetWindowLongPtrW(h, GWL_EXSTYLE) & WS_EX_TOPMOST)) {
-			SetWindowPos(h, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+		if (forceZOrder || styleChanged || this->mLastZOrderInsert != insertAfter) {
+			if (!above && (GetWindowLongPtrW(h, GWL_EXSTYLE) & WS_EX_TOPMOST)) {
+				SetWindowPos(h, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+			}
+			SetWindowPos(h, insertAfter, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+			this->mLastZOrderInsert = insertAfter;
 		}
-		SetWindowPos(h, insertAfter, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
 	}
 }
 
@@ -320,29 +379,28 @@ void WinPanelWindow::onWindowPosChanging(void* windowPos) {
 void WinPanelWindow::onBackingVisibleChanged() {
 	if (this->window == nullptr) return;
 	if (this->window->isVisible()) {
-		this->applyNativeStyle();
+		this->applyNativeStyle(true);
 		this->updateDimensions();
 		QMetaObject::invokeMethod(this, "updateDimensionsSlot", Qt::QueuedConnection);
 		this->focusWanted = this->effectiveFocusable();
 		if (this->focusWanted && (this->bKeyboardFocus.value() == FocusExclusive || intentRecent()))
 			QTimer::singleShot(0, this, &WinPanelWindow::takeKeyboardFocus);
 	} else {
+		this->mLastZOrderInsert = nullptr;
 		this->restoreForeground();
 		this->releaseAppBar();
 		relayoutOthers(this);
 	}
 }
 
-void WinPanelWindow::trySetWidth(qint32 implicitWidth) {
+void WinPanelWindow::trySetWidth(qint32 /*implicitWidth*/) {
 	if (!this->bAnchors.value().horizontalConstraint()) {
-		this->ProxyWindowBase::trySetWidth(implicitWidth);
 		this->updateDimensions();
 	}
 }
 
-void WinPanelWindow::trySetHeight(qint32 implicitHeight) {
+void WinPanelWindow::trySetHeight(qint32 /*implicitHeight*/) {
 	if (!this->bAnchors.value().verticalConstraint()) {
-		this->ProxyWindowBase::trySetHeight(implicitHeight);
 		this->updateDimensions();
 	}
 }
@@ -367,6 +425,50 @@ void WinPanelWindow::updateScreen() {
 	}
 	this->releaseAppBar(); // monitor changed
 	this->updateDimensions();
+}
+
+int WinPanelWindow::commitAppBar(Qt::Edge edge, int thickness, const RECT& monitorRc, const QRect& monitorRect, double scale) {
+	auto* h = static_cast<HWND>(this->hwnd());
+	auto* win = static_cast<WinProxiedWindow*>(this->window);
+	if (h == nullptr || win == nullptr) return 0;
+
+	auto& st = win->appbar;
+	RECT granted {};
+	auto ok = appbar::reserve(h, abEdge(edge), monitorRc, thickness, &granted);
+	qCInfo(logPanel) << "AppBar reserve edge" << int(edge) << "thickness" << thickness << "ok" << ok
+	                 << "granted" << granted.left << granted.top << granted.right << granted.bottom;
+	if (ok) {
+		auto check = appbar::checkGrantedLive(abEdge(edge), monitorRc, granted);
+		if (check.explained())
+			qCWarning(logPanel).noquote()
+			    << QString("AppBar edge %1 granted %2 px inside the monitor edge: that space is Windows' taskbar, "
+			               "hidden by Desktop Studio but still holding its app bar (not auto-hide). The runtime "
+			               "switches it to auto-hide in exclusive mode; until then this bar stacks above it.")
+			           .arg(int(edge))
+			           .arg(check.gap);
+		else if (check.gap > 0)
+			qCInfo(logPanel) << "AppBar edge" << int(edge) << "offset" << check.gap << "px by other app bars"
+			                 << "(hidden Desktop Studio taskbar:" << check.hiddenTaskbar << "px)";
+		st.active = true;
+		st.edge = int(edge);
+		st.thickness = thickness;
+		st.monitor = monitorRect;
+		switch (edge) {
+		case Qt::TopEdge: st.offsetPx = granted.top - monitorRc.top; break;
+		case Qt::BottomEdge: st.offsetPx = monitorRc.bottom - granted.bottom; break;
+		case Qt::LeftEdge: st.offsetPx = granted.left - monitorRc.left; break;
+		case Qt::RightEdge: st.offsetPx = monitorRc.right - granted.right; break;
+		}
+		// The work area moved with this bar: have this process's tiler re-read rcWork now
+		// rather than wait for Explorer's SPI_SETWORKAREA broadcast (wm/manager.cpp).
+		HWND tiler = nullptr;
+		while ((tiler = FindWindowExW(nullptr, tiler, L"DesktopStudio.QmlHost.Tiling", nullptr)) != nullptr) {
+			DWORD pid = 0;
+			GetWindowThreadProcessId(tiler, &pid);
+			if (pid == GetCurrentProcessId()) PostMessageW(tiler, WM_SETTINGCHANGE, SPI_SETWORKAREA, 0);
+		}
+	}
+	return static_cast<int>(std::lround(st.offsetPx / scale));
 }
 
 int WinPanelWindow::reserveAppBar(Qt::Edge edge, int zone, const QRect& screenGeo) {
@@ -396,52 +498,70 @@ int WinPanelWindow::reserveAppBar(Qt::Edge edge, int zone, const QRect& screenGe
 
 	// Physical thickness: logical zone * the monitor's scale (logical screen vs physical monitor).
 	auto scale = screenGeo.width() > 0 ? double(monitorRect.width()) / screenGeo.width() : 1.0;
+	if (scale <= 0.0) scale = 1.0;
 	auto thickness = static_cast<int>(std::lround(zone * scale));
+	if (thickness <= 0) {
+		this->releaseAppBar();
+		return 0;
+	}
 
 	auto& st = win->appbar;
-	if (!st.active || st.edge != int(edge) || st.thickness != thickness || st.monitor != monitorRect) {
-		RECT granted {};
-		auto ok = appbar::reserve(h, abEdge(edge), mi.rcMonitor, thickness, &granted);
-		qCInfo(logPanel) << "AppBar reserve edge" << int(edge) << "thickness" << thickness << "ok" << ok
-		                 << "granted" << granted.left << granted.top << granted.right << granted.bottom;
-		if (ok) {
-			auto check = appbar::checkGrantedLive(abEdge(edge), mi.rcMonitor, granted);
-			if (check.explained())
-				qCWarning(logPanel).noquote()
-				    << QString("AppBar edge %1 granted %2 px inside the monitor edge: that space is Windows' taskbar, "
-				               "hidden by Desktop Studio but still holding its app bar (not auto-hide). The runtime "
-				               "switches it to auto-hide in exclusive mode; until then this bar stacks above it.")
-				           .arg(int(edge))
-				           .arg(check.gap);
-			else if (check.gap > 0)
-				qCInfo(logPanel) << "AppBar edge" << int(edge) << "offset" << check.gap << "px by other app bars"
-				                 << "(hidden Desktop Studio taskbar:" << check.hiddenTaskbar << "px)";
-		}
-		if (ok) {
-			st.active = true;
-			st.edge = int(edge);
-			st.thickness = thickness;
-			st.monitor = monitorRect;
-			switch (edge) {
-			case Qt::TopEdge: st.offsetPx = granted.top - mi.rcMonitor.top; break;
-			case Qt::BottomEdge: st.offsetPx = mi.rcMonitor.bottom - granted.bottom; break;
-			case Qt::LeftEdge: st.offsetPx = granted.left - mi.rcMonitor.left; break;
-			case Qt::RightEdge: st.offsetPx = mi.rcMonitor.right - granted.right; break;
-			}
-			// The work area moved with this bar: have this process's tiler re-read rcWork now
-			// rather than wait for Explorer's SPI_SETWORKAREA broadcast (wm/manager.cpp).
-			HWND tiler = nullptr;
-			while ((tiler = FindWindowExW(nullptr, tiler, L"DesktopStudio.QmlHost.Tiling", nullptr)) != nullptr) {
-				DWORD pid = 0;
-				GetWindowThreadProcessId(tiler, &pid);
-				if (pid == GetCurrentProcessId()) PostMessageW(tiler, WM_SETTINGCHANGE, SPI_SETWORKAREA, 0);
-			}
-		}
+	if (st.active && st.edge == int(edge) && st.thickness == thickness && st.monitor == monitorRect) {
+		this->mAppBarDebounceTimer.stop();
+		this->mPendingAppBarEdge = -1;
+		this->mPendingAppBarThickness = -1;
+		return static_cast<int>(std::lround(st.offsetPx / scale));
 	}
+	if (!st.active || st.edge != int(edge) || st.monitor != monitorRect) {
+		this->mAppBarDebounceTimer.stop();
+		this->mPendingAppBarEdge = -1;
+		this->mPendingAppBarThickness = -1;
+		return this->commitAppBar(edge, thickness, mi.rcMonitor, monitorRect, scale);
+	}
+	// Already registered on the same edge/monitor: only thickness changed (e.g. bar animation).
+	this->mPendingAppBarEdge = int(edge);
+	this->mPendingAppBarThickness = thickness;
+	this->mAppBarDebounceTimer.start();
 	return static_cast<int>(std::lround(st.offsetPx / scale));
 }
 
+void WinPanelWindow::flushDebouncedAppBar() {
+	if (this->window == nullptr || renderMode() || !this->window->isVisible()) return;
+	if (this->mPendingAppBarEdge < 0 || this->mPendingAppBarThickness <= 0) return;
+	auto* h = static_cast<HWND>(this->hwnd());
+	auto* win = static_cast<WinProxiedWindow*>(this->window);
+	if (h == nullptr || win == nullptr || !win->appbar.active) return;
+	if (this->bExclusionMode.value() == ExclusionMode::Ignore || this->bcExclusiveZone.value() <= 0) return;
+
+	const auto edge = static_cast<Qt::Edge>(this->mPendingAppBarEdge);
+	const int thickness = this->mPendingAppBarThickness;
+	this->mPendingAppBarEdge = -1;
+	this->mPendingAppBarThickness = -1;
+
+	auto* monitor = MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST);
+	MONITORINFO mi {};
+	mi.cbSize = sizeof(mi);
+	GetMonitorInfoW(monitor, &mi);
+	auto monitorRect = QRect(QPoint(mi.rcMonitor.left, mi.rcMonitor.top), QPoint(mi.rcMonitor.right - 1, mi.rcMonitor.bottom - 1));
+	double scale = 1.0;
+	if (this->mTrackedScreen) {
+		auto screenGeo = qs::ds::screenGeometry(this->mTrackedScreen);
+		if (screenGeo.width() > 0) scale = double(monitorRect.width()) / screenGeo.width();
+	}
+	if (scale <= 0.0) scale = 1.0;
+
+	const int prevOffsetPx = win->appbar.offsetPx;
+	this->commitAppBar(edge, thickness, mi.rcMonitor, monitorRect, scale);
+	if (win->appbar.offsetPx != prevOffsetPx) {
+		this->updateDimensions();
+	}
+	relayoutOthers(this);
+}
+
 void WinPanelWindow::releaseAppBar() {
+	this->mAppBarDebounceTimer.stop();
+	this->mPendingAppBarEdge = -1;
+	this->mPendingAppBarThickness = -1;
 	if (this->window == nullptr || renderMode()) return;
 	auto* win = static_cast<WinProxiedWindow*>(this->window);
 	if (this->window->handle() != nullptr) appbar::remove(reinterpret_cast<HWND>(this->window->winId()));
@@ -579,12 +699,24 @@ void WinPanelWindow::applyMask(const QRegion& mask, bool hasMask) {
 	}
 
 	// Input-only mask: drawing is never clipped; clicks outside the region pass through.
-	this->window->setMask(QRegion());
+	if (!this->mNativeMaskCleared) {
+		this->window->setMask(QRegion());
+		this->mNativeMaskCleared = true;
+	}
 	this->inputMask = mask;
 	this->inputMaskActive = hasMask && !mask.isEmpty();
 	// HyprlandFocusGrab hit-tests presses against the input region.
 	this->window->setProperty("_dsInputMask", this->inputMaskActive ? QVariant::fromValue(mask) : QVariant());
-	this->window->setFlag(Qt::WindowTransparentForInput, hasMask && mask.isEmpty());
+
+	bool flagChanged = false;
+	bool styleDirty = false;
+	const bool want = hasMask && mask.isEmpty();
+	if (want != this->mTransparentForInput) {
+		this->mTransparentForInput = want;
+		this->window->setFlag(Qt::WindowTransparentForInput, want);
+		flagChanged = true;
+		styleDirty = true;
+	}
 
 	if (this->inputMaskActive) {
 		if (!this->maskTimer.isActive()) this->maskTimer.start();
@@ -593,11 +725,11 @@ void WinPanelWindow::applyMask(const QRegion& mask, bool hasMask) {
 		this->maskTimer.stop();
 		if (this->maskTransparent) {
 			this->maskTransparent = false;
-			this->applyNativeStyle();
+			styleDirty = true;
 		}
 	}
-	// setFlag() recreates the native style; restore ours.
-	this->applyNativeStyle();
+	// setFlag() recreates the native style; restore ours only when flags or maskTransparent changed.
+	if (styleDirty) this->applyNativeStyle(flagChanged);
 }
 
 void WinPanelWindow::pollMask() {

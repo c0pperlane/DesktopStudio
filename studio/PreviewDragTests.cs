@@ -377,9 +377,10 @@ namespace DesktopStudio
             AssertDrag(Format.Edge(saved,"dock")=="right" && Format.EdgeStyle(saved,"dock")=="flush" &&
                 Format.EdgeStyle(saved,"top")=="melt","appearance controls persist independent shapes and position");
             var canvas=Get<Canvas>("PreviewCanvas");
+            var rightArea=BarCanvasArea("right","flush");
             var dock=Format.Each(layout).First(w=>Format.S(w,"surface")=="dock" && Format.S(w,"group")=="left");
             var at=bounds[Format.S(dock,"id")];
-            AssertDrag(Math.Abs(at.Right-canvas.Width)<.001 && at.Top>0,"right dock uses the edge below the top bar");
+            AssertDrag(Math.Abs(at.Right-rightArea.Right)<.001 && at.Top>rightArea.Top,"right dock uses the edge below the top bar");
             var item=Format.Each(layout).First(w=>Format.S(w,"surface")=="desktop" && Format.S(w,"type")=="clock");
             string id=Format.S(item,"id");
             var rect=bounds[id];
@@ -389,7 +390,7 @@ namespace DesktopStudio
             var end=new Point(mid.Left+mid.Width*.18,mid.Top+mid.Height*.3);
             AssertDrag(StartPreviewDrag(from),"select desktop on side dock layout");
             UpdatePreviewDrag(end);
-            AssertDrag(drag.Surface=="dock" && drag.Group=="center" && Math.Abs(drag.Proposed.Right-canvas.Width)<.001 &&
+            AssertDrag(drag.Surface=="dock" && drag.Group=="center" && Math.Abs(drag.Proposed.Right-rightArea.Right)<.001 &&
                 drag.Target.Width<drag.Target.Height,"live sidebar insertion and vertical group target");
             var proposed=drag.Proposed;
             FinishPreviewDrag(end);

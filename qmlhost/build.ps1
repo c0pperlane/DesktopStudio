@@ -9,6 +9,7 @@
 #
 # Deploy layout (also what the top-level build.ps1 puts in bin\):
 #   <OutDir>\QmlHost.exe            launcher (no Qt, static CRT)
+#   <OutDir>\QmlHostWmHelper.exe    elevated WM helper (/SUBSYSTEM:WINDOWS, no Qt, static CRT)
 #   <OutDir>\qt\QmlHostCore.exe     + Qt (windeployqt, trimmed) + app-local MSVC runtime DLLs
 #   <OutDir>\qt\samples\            bundled sample shells (--acceptance renders them)
 #   <OutDir>\licenses\              Quickshell, Qt (LGPL/GPL + SBOMs), third_party licenses
@@ -115,13 +116,14 @@ Step "Staging deploy to $OutDir"
 $qtOut = Join-Path $OutDir 'qt'
 $lic = Join-Path $OutDir 'licenses'
 # Replace only what this script owns: -OutDir may be the shared bin\ (renders\ in out\ is kept too).
-$owned = @('QmlHost.exe', 'qt', 'samples', 'licenses\Qt', 'licenses\Quickshell-*', 'licenses\Caelestia-*',
+$owned = @('QmlHost.exe', 'QmlHostWmHelper.exe', 'qt', 'samples', 'licenses\Qt', 'licenses\Quickshell-*', 'licenses\Caelestia-*',
            'licenses\M3Shapes-*', 'licenses\rgbcx-*', 'licenses\MaterialColorUtilities-*', 'licenses\RoundedPolygonQmlJs-*', 'licenses\MSVC-*')
 foreach ($o in $owned) {
     Get-Item (Join-Path $OutDir $o) -Force -ErrorAction SilentlyContinue | Remove-Item -Recurse -Force
 }
 New-Item -ItemType Directory -Force $qtOut | Out-Null
 Copy-Item (Join-Path $BuildDir 'QmlHost.exe') $OutDir
+Copy-Item (Join-Path $BuildDir 'QmlHostWmHelper.exe') $OutDir
 Copy-Item (Join-Path $BuildDir 'QmlHostCore.exe') $qtOut
 # Multicall Linux-command shim (src/shim/ds-shim.cpp), next to QmlHostCore.exe.
 if (Test-Path (Join-Path $BuildDir 'ds-shim.exe')) { Copy-Item (Join-Path $BuildDir 'ds-shim.exe') $qtOut }
@@ -284,5 +286,5 @@ foreach ($n in 'vcruntime140.dll', 'vcruntime140_1.dll', 'msvcp140.dll') { [void
 foreach ($n in $needed) { Copy-Item (Join-Path $crt $n) $qtOut -Force }
 Step ("MSVC runtime (app-local from {0}): {1}" -f $crt, (($needed | Sort-Object) -join ', '))
 
-$size = (Get-ChildItem (Join-Path $OutDir 'QmlHost.exe'), $qtOut, (Join-Path $lic 'Qt') -Recurse -File | Measure-Object Length -Sum).Sum
+$size = (Get-ChildItem (Join-Path $OutDir 'QmlHost.exe'), (Join-Path $OutDir 'QmlHostWmHelper.exe'), $qtOut, (Join-Path $lic 'Qt') -Recurse -File | Measure-Object Length -Sum).Sum
 Step ("Done: {0} ({1:N1} MiB)" -f (Join-Path $OutDir 'QmlHost.exe'), ($size / 1MB))

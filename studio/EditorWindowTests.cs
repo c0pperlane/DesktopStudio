@@ -43,6 +43,7 @@ namespace DesktopStudio
             try{
                 TestColumnPlans();
                 TestPlacement();
+                Expect(window.Topmost,"Studio main window must start always on top (Topmost == true)");
                 // Real layout at the narrowest window: the wide panel still leaves the preview and its button.
                 mode="layout";selected="";layoutPage="general";Refresh();
                 foreach(bool wide in new[]{false,true}){
@@ -223,7 +224,7 @@ namespace DesktopStudio
 
         void TestGpuModeSettings()
         {
-            Expect(GpuSettings.Mode(layout)==GpuSettings.Igpu && GpuSettings.ModeIndex(layout)==0,"default GPU mode must be iGPU Only");
+            Expect(GpuSettings.Mode(layout)==GpuSettings.Dgpu && GpuSettings.ModeIndex(layout)==1,"default GPU mode must be Use dGPU when available");
             bool badRefused=false;
             var invalid=Format.Parse(Format.JsonText(layout));
             invalid["gpuMode"]="auto-invalid";
@@ -235,28 +236,28 @@ namespace DesktopStudio
             var perfCombo=Tree(Side).OfType<ComboBox>().SingleOrDefault(c=>AutomationProperties.GetName(c)==GpuSettings.ControlName);
             Expect(perfCombo!=null && perfCombo.Items.Count==2 && Equals(perfCombo.Items[0],"iGPU Only") && Equals(perfCombo.Items[1],"Use dGPU when available"),
                 "Performance view must expose Compute GPU options");
-            perfCombo.SelectedIndex=1;
-            Expect(GpuSettings.Mode(layout)==GpuSettings.Dgpu && GpuSettings.ReadSidecarMode(path)==GpuSettings.Dgpu,
-                "Selecting Use dGPU when available must persist to layout.json and gpu-mode.json");
+            perfCombo.SelectedIndex=0;
+            Expect(GpuSettings.Mode(layout)==GpuSettings.Igpu && GpuSettings.ReadSidecarMode(path)==GpuSettings.Igpu,
+                "Selecting iGPU Only must persist to layout.json and gpu-mode.json");
 
             // Appearance -> Theme reflects the same Compute GPU setting
             ShowAppearancePage("desktop");
             var themeCombo=Tree(Side).OfType<ComboBox>().SingleOrDefault(c=>AutomationProperties.GetName(c)==GpuSettings.ControlName && IsShownInTree(c));
-            Expect(themeCombo!=null && themeCombo.SelectedIndex==1,"Appearance Theme must reflect Use dGPU when available");
+            Expect(themeCombo!=null && themeCombo.SelectedIndex==0,"Appearance Theme must reflect iGPU Only");
 
-            // QML Dotfiles -> General exposes the same Compute GPU setting and switches back to iGPU Only
+            // QML Dotfiles -> General exposes the same Compute GPU setting and switches back to Use dGPU when available
             mode="qml";qmlPage="overview";Refresh();
             var qmlCombo=Tree(Side).OfType<ComboBox>().SingleOrDefault(c=>AutomationProperties.GetName(c)==GpuSettings.ControlName && IsShownInTree(c));
-            Expect(qmlCombo!=null && qmlCombo.SelectedIndex==1,"QML Dotfiles General must expose Compute GPU");
-            qmlCombo.SelectedIndex=0;
-            Expect(GpuSettings.Mode(layout)==GpuSettings.Igpu && GpuSettings.ReadSidecarMode(path)==GpuSettings.Igpu,
-                "Switching back to iGPU Only in QML Dotfiles must persist to layout.json and gpu-mode.json");
+            Expect(qmlCombo!=null && qmlCombo.SelectedIndex==0,"QML Dotfiles General must expose Compute GPU");
+            qmlCombo.SelectedIndex=1;
+            Expect(GpuSettings.Mode(layout)==GpuSettings.Dgpu && GpuSettings.ReadSidecarMode(path)==GpuSettings.Dgpu,
+                "Switching back to Use dGPU when available in QML Dotfiles must persist to layout.json and gpu-mode.json");
 
             // Undo & Redo round-trip gpuMode
             Undo();
-            Expect(GpuSettings.Mode(layout)==GpuSettings.Dgpu && GpuSettings.ReadSidecarMode(path)==GpuSettings.Dgpu,"Undo must restore dgpu mode");
+            Expect(GpuSettings.Mode(layout)==GpuSettings.Igpu && GpuSettings.ReadSidecarMode(path)==GpuSettings.Igpu,"Undo must restore igpu mode");
             Undo();
-            Expect(GpuSettings.Mode(layout)==GpuSettings.Igpu && GpuSettings.ReadSidecarMode(path)==GpuSettings.Igpu,"Second undo must restore igpu mode");
+            Expect(GpuSettings.Mode(layout)==GpuSettings.Dgpu && GpuSettings.ReadSidecarMode(path)==GpuSettings.Dgpu,"Second undo must restore dgpu mode");
 
             // Settings search finds Compute GPU from Layout view
             mode="layout";layoutPage="general";selected="";Refresh();
@@ -265,6 +266,56 @@ namespace DesktopStudio
             Expect(perfLink!=null,"Searching 'dgpu' in Layout must offer Performance matches");
             Get<TextBox>("SettingsSearch").Text="";
             Refresh();
+
+            // SyncSidecar preserves forceIgpu: true in gpu-mode.json
+            string sidecarPath=GpuSettings.SidecarPathFor(path);
+            File.WriteAllText(sidecarPath,"{\"gpuMode\":\"dgpu\",\"forceIgpu\":true}\n");
+            GpuSettings.SyncSidecar(path,layout,true);
+            var sidecarObj=new System.Web.Script.Serialization.JavaScriptSerializer().DeserializeObject(Format.ReadShared(sidecarPath)) as Json;
+            Expect(sidecarObj!=null && Format.B(sidecarObj,"forceIgpu",false) && Format.S(sidecarObj,GpuSettings.Key)==GpuSettings.Mode(layout) &&
+                Format.S(sidecarObj,GpuSettings.FpsKey)==GpuSettings.QmlFpsCap(layout),
+                "GpuSettings.SyncSidecar must preserve forceIgpu: true in gpu-mode.json");
+            File.Delete(sidecarPath);
+            GpuSettings.SyncSidecar(path,layout,true);
+
+            // QML frame rate selector: default auto (omitted from layout), validation, cross-view sync, and Undo/Redo
+            Expect(GpuSettings.QmlFpsCap(layout)==GpuSettings.FpsAuto && GpuSettings.QmlFpsCapIndex(layout)==0 && !layout.ContainsKey(GpuSettings.FpsKey),
+                "default QML frame rate must be auto and omitted from layout");
+            bool badFpsRefused=false;
+            var invalidFps=Format.Parse(Format.JsonText(layout));
+            invalidFps[GpuSettings.FpsKey]="999";
+            try{Format.Parse(Format.JsonText(invalidFps));}catch(FormatException){badFpsRefused=true;}
+            Expect(badFpsRefused,"invalid qmlFpsCap string must be rejected");
+
+            mode="performance";selected="";Refresh();
+            var perfFpsCombo=Tree(Side).OfType<ComboBox>().SingleOrDefault(c=>AutomationProperties.GetName(c)==GpuSettings.FpsControlName);
+            Expect(perfFpsCombo!=null && perfFpsCombo.Items.Count==5 && Equals(perfFpsCombo.Items[0],"Auto (60 FPS on dGPU)") &&
+                Equals(perfFpsCombo.Items[1],"60 FPS") && Equals(perfFpsCombo.Items[2],"30 FPS") &&
+                Equals(perfFpsCombo.Items[3],"120 FPS") && Equals(perfFpsCombo.Items[4],"Display refresh"),
+                "Performance view must expose QML frame rate options");
+            perfFpsCombo.SelectedIndex=2;
+            Expect(GpuSettings.QmlFpsCap(layout)=="30" && Format.S(layout,GpuSettings.FpsKey)=="30" && GpuSettings.ReadSidecarQmlFpsCap(path)=="30",
+                "Selecting 30 FPS must persist to layout.json and gpu-mode.json");
+
+            ShowAppearancePage("desktop");
+            var themeFpsCombo=Tree(Side).OfType<ComboBox>().SingleOrDefault(c=>AutomationProperties.GetName(c)==GpuSettings.FpsControlName && IsShownInTree(c));
+            Expect(themeFpsCombo!=null && themeFpsCombo.SelectedIndex==2,"Appearance Theme must reflect 30 FPS");
+
+            mode="qml";qmlPage="overview";Refresh();
+            var qmlFpsCombo=Tree(Side).OfType<ComboBox>().SingleOrDefault(c=>AutomationProperties.GetName(c)==GpuSettings.FpsControlName && IsShownInTree(c));
+            Expect(qmlFpsCombo!=null && qmlFpsCombo.SelectedIndex==2,"QML Dotfiles Overview must expose QML frame rate");
+            qmlFpsCombo.SelectedIndex=4;
+            Expect(GpuSettings.QmlFpsCap(layout)=="0" && Format.S(layout,GpuSettings.FpsKey)=="0" && GpuSettings.ReadSidecarQmlFpsCap(path)=="0",
+                "Selecting Display refresh in QML Dotfiles must persist '0' to layout.json and gpu-mode.json");
+
+            Undo();
+            Expect(GpuSettings.QmlFpsCap(layout)=="30" && GpuSettings.ReadSidecarQmlFpsCap(path)=="30","Undo must restore 30 FPS");
+            Redo();
+            Expect(GpuSettings.QmlFpsCap(layout)=="0" && GpuSettings.ReadSidecarQmlFpsCap(path)=="0","Redo must restore Display refresh");
+            Undo();
+            Undo();
+            Expect(GpuSettings.QmlFpsCap(layout)==GpuSettings.FpsAuto && !layout.ContainsKey(GpuSettings.FpsKey) &&
+                GpuSettings.ReadSidecarQmlFpsCap(path)==GpuSettings.FpsAuto,"Second undo must restore auto and omit qmlFpsCap from layout");
         }
 
         void TestDesktopSwitchAnimationSettings()

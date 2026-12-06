@@ -18,6 +18,10 @@ class StatusWriter: public QObject {
 
 public:
 	explicit StatusWriter(QString path, QString configDir, QObject* parent = nullptr);
+	~StatusWriter() override;
+
+	static void setGpuInfo(const QString& adapter, bool discrete, int fpsCap);
+	static void setFpsCap(int fpsCap);
 
 	void setState(const QString& state);
 	[[nodiscard]] QString state() const { return this->mState; }

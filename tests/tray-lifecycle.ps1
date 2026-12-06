@@ -6,6 +6,10 @@ param(
 $ErrorActionPreference = 'Stop'
 $fixture = Join-Path ([IO.Path]::GetTempPath()) ('DesktopStudio-tray-test-' + [guid]::NewGuid().ToString('N'))
 [void][IO.Directory]::CreateDirectory($fixture)
+$qmlRoot = Join-Path $fixture 'qml-shells'
+[void][IO.Directory]::CreateDirectory($qmlRoot)
+$prevQmlRoot = $env:DESKTOPSTUDIO_QML_SHELLS_ROOT
+$env:DESKTOPSTUDIO_QML_SHELLS_ROOT = $qmlRoot
 try {
     foreach ($name in @('Studio.exe', 'Runtime.exe', 'Panels.exe')) {
         Copy-Item -LiteralPath (Join-Path $Bin $name) -Destination $fixture
@@ -18,6 +22,7 @@ try {
     & $driver $fixture $profile
     if ($LASTEXITCODE) { throw 'Tray lifecycle fixture failed.' }
 } finally {
+    if ($null -eq $prevQmlRoot) { Remove-Item Env:\DESKTOPSTUDIO_QML_SHELLS_ROOT -ErrorAction SilentlyContinue } else { $env:DESKTOPSTUDIO_QML_SHELLS_ROOT = $prevQmlRoot }
     $resolved = [IO.Path]::GetFullPath($fixture)
     $prefix = [IO.Path]::Combine([IO.Path]::GetTempPath(), 'DesktopStudio-tray-test-')
     if ($resolved.StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase)) {

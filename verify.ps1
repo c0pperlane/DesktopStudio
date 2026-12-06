@@ -19,7 +19,7 @@ try{
     $versionFile=Join-Path $Bin 'version.txt'
     if(Test-Path -LiteralPath $versionFile){
         $expected=[Version]([IO.File]::ReadAllText($versionFile).Trim())
-        foreach($exe in 'Runtime.exe','StudioBackdrop.dll','DesktopStudioTray.dll','LidFold.exe','Studio.exe','Panels.exe','Addons.exe','Media.exe','ShellSettings.exe','SafeStart.exe','QmlHost.exe','qt\QmlHostCore.exe','qt\ds-shim.exe'){
+        foreach($exe in 'Runtime.exe','StudioBackdrop.dll','DesktopStudioTray.dll','LidFold.exe','Studio.exe','Panels.exe','Addons.exe','Media.exe','ShellSettings.exe','SafeStart.exe','QmlHost.exe','QmlHostWmHelper.exe','qt\QmlHostCore.exe','qt\ds-shim.exe'){
             $path=Join-Path $Bin $exe;if(!(Test-Path -LiteralPath $path)){continue}
             $info=(Get-Item -LiteralPath $path).VersionInfo
             $actual=New-Object Version($info.FileMajorPart,$info.FileMinorPart,$info.FileBuildPart,$info.FilePrivatePart)
@@ -27,6 +27,20 @@ try{
         }
         Write-Output "PASS   every executable carries version $expected"
     }
+    $wmHelper=Join-Path $Bin 'QmlHostWmHelper.exe'
+    if(!(Test-Path -LiteralPath $wmHelper)){throw "QmlHostWmHelper.exe missing from $Bin."}
+    $fs=[IO.File]::OpenRead($wmHelper)
+    try{
+        $br=New-Object IO.BinaryReader($fs)
+        if($br.ReadUInt16() -ne 0x5A4D){throw "QmlHostWmHelper.exe is not a valid MZ executable."}
+        $fs.Position=0x3C;$pe=$br.ReadInt32();$fs.Position=$pe
+        if($br.ReadUInt32() -ne 0x00004550){throw "QmlHostWmHelper.exe has no PE signature."}
+        $fs.Position=$pe+24;$magic=$br.ReadUInt16()
+        if($magic -ne 0x010B -and $magic -ne 0x020B){throw "QmlHostWmHelper.exe has unknown PE magic $magic."}
+        $fs.Position=$pe+24+68;$subsys=$br.ReadUInt16()
+        if($subsys -ne 2){throw "QmlHostWmHelper.exe has PE Subsystem $subsys, expected 2 (IMAGE_SUBSYSTEM_WINDOWS_GUI)."}
+    }finally{$fs.Dispose()}
+    Write-Output 'PASS   QmlHostWmHelper.exe uses IMAGE_SUBSYSTEM_WINDOWS_GUI (Subsystem=2)'
     $report=Join-Path $testDir 'studio.txt'
     Test-App 'Studio.exe' @('--self-test','--report',('"'+$report+'"'))
     if(!(Test-Path $report) -or (Get-Content $report -Raw) -notmatch '^PASS'){throw 'Studio did not report success.'}

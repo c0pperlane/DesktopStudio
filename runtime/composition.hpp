@@ -24,6 +24,9 @@ inline GpuAdapterProbe probeGpuAdapters()
     GpuAdapterProbe out;
     IDXGIFactory6 *f6 = nullptr;
     IDXGIFactory1 *f1 = nullptr;
+    LUID prefMinLuid{}, prefHighLuid{};
+    std::wstring prefMinName, prefHighName;
+    bool havePrefMin = false, havePrefHigh = false;
     if (SUCCEEDED(CreateDXGIFactory1(__uuidof(IDXGIFactory6), reinterpret_cast<void **>(&f6))) && f6)
     {
         auto queryPref = [&](DXGI_GPU_PREFERENCE pref, LUID &luid, std::wstring &name, bool &have) {
@@ -44,14 +47,22 @@ inline GpuAdapterProbe probeGpuAdapters()
                 }
             }
         };
-        queryPref(DXGI_GPU_PREFERENCE_MINIMUM_POWER, out.minPowerLuid, out.minPowerName, out.haveMinPower);
-        queryPref(DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE, out.highPerfLuid, out.highPerfName, out.haveHighPerf);
+        queryPref(DXGI_GPU_PREFERENCE_MINIMUM_POWER, prefMinLuid, prefMinName, havePrefMin);
+        queryPref(DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE, prefHighLuid, prefHighName, havePrefHigh);
         f1 = f6;
     }
     else
     {
         CreateDXGIFactory1(__uuidof(IDXGIFactory1), reinterpret_cast<void **>(&f1));
     }
+
+    struct Candidate
+    {
+        LUID luid{};
+        std::wstring name;
+        SIZE_T dedicatedVram = 0;
+    };
+    std::vector<Candidate> hw;
     if (f1)
     {
         for (UINT i = 0; i < 16; ++i)
@@ -64,22 +75,73 @@ inline GpuAdapterProbe probeGpuAdapters()
             release(a);
             if (!ok)
                 continue;
-            if (!out.haveMinPower)
-            {
-                out.minPowerLuid = d.AdapterLuid;
-                out.minPowerName = d.Description;
-                out.haveMinPower = true;
-            }
-            else if ((!out.haveHighPerf || sameAdapterLuid(out.highPerfLuid, out.minPowerLuid)) &&
-                     !sameAdapterLuid(d.AdapterLuid, out.minPowerLuid))
-            {
-                out.highPerfLuid = d.AdapterLuid;
-                out.highPerfName = d.Description;
-                out.haveHighPerf = true;
-            }
+            hw.push_back({d.AdapterLuid, d.Description, d.DedicatedVideoMemory});
         }
     }
     release(f1); // releases f6 when f1 == f6
+
+    if (hw.size() == 1)
+    {
+        out.minPowerLuid = out.highPerfLuid = hw[0].luid;
+        out.minPowerName = out.highPerfName = hw[0].name;
+        out.haveMinPower = out.haveHighPerf = true;
+        out.haveDistinctDiscrete = false;
+        return out;
+    }
+
+    if (hw.size() >= 2)
+    {
+        auto findByLuid = [&](const LUID &target) -> const Candidate * {
+            for (const auto &c : hw)
+                if (sameAdapterLuid(c.luid, target))
+                    return &c;
+            return nullptr;
+        };
+        const Candidate *minCand = havePrefMin ? findByLuid(prefMinLuid) : nullptr;
+        const Candidate *highCand = havePrefHigh ? findByLuid(prefHighLuid) : nullptr;
+        if (minCand && highCand && !sameAdapterLuid(minCand->luid, highCand->luid))
+        {
+            out.minPowerLuid = minCand->luid;
+            out.minPowerName = minCand->name;
+            out.highPerfLuid = highCand->luid;
+            out.highPerfName = highCand->name;
+        }
+        else
+        {
+            // UserGpuPreferences poisoning (both preferences return identical LUID) or no DXGI 1.6:
+            // rank hardware adapters by DedicatedVideoMemory.
+            minCand = &hw[0];
+            highCand = &hw[0];
+            for (size_t k = 1; k < hw.size(); ++k)
+            {
+                if (hw[k].dedicatedVram < minCand->dedicatedVram)
+                    minCand = &hw[k];
+                if (hw[k].dedicatedVram >= highCand->dedicatedVram)
+                    highCand = &hw[k];
+            }
+            out.minPowerLuid = minCand->luid;
+            out.minPowerName = minCand->name;
+            out.highPerfLuid = highCand->luid;
+            out.highPerfName = highCand->name;
+        }
+        out.haveMinPower = true;
+        out.haveHighPerf = true;
+        out.haveDistinctDiscrete = !sameAdapterLuid(out.highPerfLuid, out.minPowerLuid);
+        return out;
+    }
+
+    if (havePrefMin)
+    {
+        out.minPowerLuid = prefMinLuid;
+        out.minPowerName = prefMinName;
+        out.haveMinPower = true;
+    }
+    if (havePrefHigh)
+    {
+        out.highPerfLuid = prefHighLuid;
+        out.highPerfName = prefHighName;
+        out.haveHighPerf = true;
+    }
     out.haveDistinctDiscrete = out.haveMinPower && out.haveHighPerf && !sameAdapterLuid(out.highPerfLuid, out.minPowerLuid);
     return out;
 }
@@ -111,7 +173,7 @@ struct Compositor
     std::wstring adapterName;
     LUID adapterLuid{};
     bool isDiscrete = false;
-    bool preferDiscrete = false;
+    bool preferDiscrete = true;
     bool forceIgpuFallback = false;
     bool tried = false;
 

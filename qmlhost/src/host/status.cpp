@@ -11,13 +11,39 @@
 
 namespace qmlhost {
 
+namespace {
+StatusWriter* sInstance = nullptr;
+QString sGpuAdapter;
+bool sGpuDiscrete = false;
+int sFpsCap = -1;
+} // namespace
+
 StatusWriter::StatusWriter(QString path, QString configDir, QObject* parent)
     : QObject(parent)
     , path(std::move(path))
     , configDir(std::move(configDir)) {
+	sInstance = this;
 	this->writeTimer.setSingleShot(true);
 	this->writeTimer.setInterval(500);
 	QObject::connect(&this->writeTimer, &QTimer::timeout, this, &StatusWriter::writeNow);
+}
+
+StatusWriter::~StatusWriter() {
+	if (sInstance == this) sInstance = nullptr;
+}
+
+void StatusWriter::setGpuInfo(const QString& adapter, bool discrete, int fpsCap) {
+	if (sGpuAdapter == adapter && sGpuDiscrete == discrete && (fpsCap < 0 || sFpsCap == fpsCap)) return;
+	sGpuAdapter = adapter;
+	sGpuDiscrete = discrete;
+	if (fpsCap >= 0) sFpsCap = fpsCap;
+	if (sInstance != nullptr) sInstance->scheduleWrite();
+}
+
+void StatusWriter::setFpsCap(int fpsCap) {
+	if (fpsCap < 0 || sFpsCap == fpsCap) return;
+	sFpsCap = fpsCap;
+	if (sInstance != nullptr) sInstance->scheduleWrite();
 }
 
 void StatusWriter::setState(const QString& state) {
@@ -75,6 +101,9 @@ void StatusWriter::writeNow() {
 	}
 	obj["errors"] = errs;
 	obj["warnings"] = QmlLog::instance().warnings();
+	if (!sGpuAdapter.isEmpty()) obj["gpuAdapter"] = sGpuAdapter;
+	obj["gpuDiscrete"] = sGpuDiscrete;
+	if (sFpsCap >= 0) obj["fpsCap"] = sFpsCap;
 	writeJson(this->path, QJsonDocument(obj));
 }
 

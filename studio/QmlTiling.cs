@@ -50,7 +50,7 @@ namespace DesktopStudio
 
         // ---- Elevated helper (qmlhost\src\win\wmhelper.hpp) ----------------------------------------
         // Windows of programs that run as administrator (Task Manager, admin terminals, installers) cannot
-        // be moved by QmlHost (UIPI). The opt-in helper is a copy of QmlHost.exe in
+        // be moved by QmlHost (UIPI). The opt-in helper is a copy of QmlHostWmHelper.exe in
         // %ProgramFiles%\DesktopStudio\QmlHostWmHelper started by the scheduled task below (highest run
         // level, so no prompt each time); installing and removing it asks for permission once.
         internal const string QmlAdminHelperLabel="Tile admin windows too (Task Manager, admin terminals)";
@@ -62,7 +62,7 @@ namespace DesktopStudio
         {
             string pf=Environment.GetEnvironmentVariable("ProgramW6432");
             if(String.IsNullOrEmpty(pf))pf=Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles);
-            return Path.Combine(pf,"DesktopStudio","QmlHostWmHelper","QmlHost.exe");
+            return Path.Combine(pf,"DesktopStudio","QmlHostWmHelper","QmlHostWmHelper.exe");
         }
 
         internal static bool QmlAdminHelperInstalled(){try{return File.Exists(QmlAdminHelperPath());}catch(Exception){return false;}}
@@ -135,7 +135,7 @@ namespace DesktopStudio
             QmlCheck(QmlAdminStatusLine(n,helper,false)=="2 admin windows can't be tiled — enable the helper","status line without the helper");
             QmlCheck(QmlAdminStatusLine(1,"failed",true)=="1 admin window can't be tiled — the helper did not start; remove it and install it again","status line when the helper failed");
             QmlCheck(QmlAdminStatusLine(0,"connected",true)==null,"no line when every admin window tiles");
-            QmlCheck(QmlAdminHelperPath().EndsWith("\\DesktopStudio\\QmlHostWmHelper\\QmlHost.exe",StringComparison.OrdinalIgnoreCase),"helper copy lives in Program Files");
+            QmlCheck(QmlAdminHelperPath().EndsWith("\\DesktopStudio\\QmlHostWmHelper\\QmlHostWmHelper.exe",StringComparison.OrdinalIgnoreCase),"helper copy lives in Program Files");
         }
 
         void QmlAdminHelper(bool install)

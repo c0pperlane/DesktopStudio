@@ -416,7 +416,7 @@ private:
 	void applyBorder(Managed& m, bool force = false);
 	void applyAllBorders(bool force = false);
 	void refreshBordersForFocus();
-	void keepUntiledAboveTiles();
+	void keepUntiledAboveTiles(bool fromPoll = false);
 	void notifyState(WinId w);
 
 	// Win32 calls on managed windows; elevated ones go through the helper.
@@ -515,6 +515,8 @@ private:
 	QSet<HWND> helperRefused;   // windows the helper will not touch (left alone)
 	QByteArray lastStatus;
 	bool started = false;
+	bool zOrderDirty = true;
+	qint64 lastZOrderScanAt = 0;
 	QList<QMetaObject::Connection> conns;
 };
 
@@ -698,7 +700,7 @@ void Manager::pollFiles() {
 			auto ait = this->wins.find(activeH);
 			if (ait != this->wins.end()) this->applyBorder(ait.value(), true);
 		}
-		this->keepUntiledAboveTiles();
+		this->keepUntiledAboveTiles(true);
 		return;
 	}
 	if (configChanged) {
@@ -710,8 +712,9 @@ void Manager::pollFiles() {
 		this->markAllDirty();
 	}
 	this->readScheme();
+	this->zOrderDirty = true;
 	this->applyAllBorders(true);
-	this->keepUntiledAboveTiles();
+	this->keepUntiledAboveTiles(false);
 }
 
 void Manager::startWm() {
@@ -775,29 +778,41 @@ void Manager::startWm() {
 	                                  WINEVENT_OUTOFCONTEXT);
 
 	auto* model = DesktopModel::instance();
-	this->conns << QObject::connect(model, &DesktopModel::windowAdded, this, [this](quintptr h) { this->consider(h, true); });
+	this->conns << QObject::connect(model, &DesktopModel::windowAdded, this, [this](quintptr h) {
+		this->zOrderDirty = true;
+		this->consider(h, true);
+	});
 	this->conns << QObject::connect(model, &DesktopModel::windowRemoved, this, [this](quintptr h) {
+		this->zOrderDirty = true;
 		this->forget(h, false, "left the window list (closed, hidden or untitled)");
 		this->helperRefused.remove(toHwnd(h));
 		if (this->elevatedSkipped.remove(toHwnd(h))) this->writeStatus();
 	});
 	this->conns << QObject::connect(model, &DesktopModel::windowChanged, this, [this](quintptr h) {
 		if (this->selfNotify.remove(h)) return;
+		this->zOrderDirty = true;
 		this->consider(h, false);
 	});
 	this->conns << QObject::connect(model, &DesktopModel::currentWorkspaceChanged, this, [this] {
 		this->dirtyAll = true;
-		if (desktop::DesktopSwitchAnimator::instance().isInFlight()) this->performLayout();
-		else this->scheduleLayout();
+		this->zOrderDirty = true;
+		this->scheduleLayout();
 		this->refreshBordersForFocus();
-		if (policy::followMouseEnabled(this->cfg.followMouse)) this->hoverTimer.start(90);
+		if (policy::followMouseEnabled(this->cfg.followMouse)) {
+			const int delayMs = desktop::DesktopSwitchAnimator::instance().shouldAnimate() ? 320 : 140;
+			this->hoverTimer.start(delayMs);
+		}
 	});
 	this->conns << QObject::connect(model, &DesktopModel::monitorsChanged, this, [this] {
+		this->zOrderDirty = true;
 		auto* m = DesktopModel::instance();
 		for (auto h: m->windowOrder()) this->consider(h, false);
 		this->markAllDirty();
 	});
-	this->conns << QObject::connect(model, &DesktopModel::activeWindowChanged, this, [this] { this->refreshBordersForFocus(); });
+	this->conns << QObject::connect(model, &DesktopModel::activeWindowChanged, this, [this] {
+		this->zOrderDirty = true;
+		this->refreshBordersForFocus();
+	});
 
 	// Elevated helper callbacks run from inside a helper call: defer them.
 	this->helper.onConnected = [this] { QTimer::singleShot(0, this, [this] { this->helperConnected(); }); };
@@ -1094,7 +1109,7 @@ void Manager::consider(WinId w, bool fresh) {
 		if (this->engine.parkedKey(w, &kept)) {
 			bool keptGone = true;
 			for (const auto& g: this->monitorGeos()) keptGone = keptGone && g.name != kept.monitor;
-			auto back = policy::returnKey(kept, key, winKeyDown(), keptGone);
+			auto back = policy::returnKey(kept, key, winKeyDown() && !model->isSwitchRecent(400), keptGone);
 			if (back != key) {
 				this->treeLog(w, QString("came back on %1; returns to its kept slot on %2").arg(keyText(key), keyText(back)));
 				key = back;
@@ -1184,7 +1199,7 @@ void Manager::consider(WinId w, bool fresh) {
 		bool wsChanged = st->key.workspace != key.workspace;
 		bool monitorGone = true;
 		for (const auto& g: this->monitorGeos()) monitorGone = monitorGone && g.name != st->key.monitor;
-		bool user = winKeyDown();
+		bool user = winKeyDown() && !model->isSwitchRecent(400);
 		if (wsChanged || (!busy && !grace && policy::followMonitor(false, user, monitorGone))) {
 			auto old = st->key;
 			this->engine.moveWindow(w, key, 0);
@@ -1452,7 +1467,8 @@ void Manager::performLayout() {
 		}
 	}
 	// applyFloat entries of windows on other workspaces stay until they are visible.
-	this->keepUntiledAboveTiles();
+	this->zOrderDirty = true;
+	this->keepUntiledAboveTiles(false);
 }
 
 void Manager::place(Managed& m, const QRect& visible, bool animate) {
@@ -1729,18 +1745,20 @@ void Manager::applyAllBorders(bool force) {
 
 void Manager::refreshBordersForFocus() {
 	if (!this->started) return;
+	this->zOrderDirty = true;
 	this->applyAllBorders(true);
-	this->keepUntiledAboveTiles();
+	this->keepUntiledAboveTiles(false);
 	this->borderSettlePass = 0;
 	this->borderSettleTimer.start(35);
 }
 
 void Manager::onForegroundEvent(HWND /*h*/) {
 	if (!this->started) return;
+	this->zOrderDirty = true;
 	this->refreshBordersForFocus();
 }
 
-void Manager::keepUntiledAboveTiles() {
+void Manager::keepUntiledAboveTiles(bool fromPoll) {
 	if (!this->started || desktop::renderMode()) return;
 	auto* model = DesktopModel::instance();
 	int cur = model->currentWorkspace();
@@ -1800,19 +1818,13 @@ void Manager::keepUntiledAboveTiles() {
 		}
 	}
 
-	if (promotedAny) {
-		if (auto* gui = qobject_cast<QGuiApplication*>(QCoreApplication::instance())) {
-			for (QWindow* qw: gui->topLevelWindows()) {
-				if (!qw || !qw->isVisible()) continue;
-				HWND ph = reinterpret_cast<HWND>(qw->winId());
-				if (ph && IsWindow(ph) && (GetWindowLongPtrW(ph, GWL_EXSTYLE) & WS_EX_TOPMOST)) {
-					SetWindowPos(ph, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
-				}
-			}
-		}
-	}
-
+	if (promotedAny) this->zOrderDirty = true;
 	if (gameMode) return;
+
+	const qint64 now = this->clock.elapsed();
+	if (fromPoll && !this->zOrderDirty && (now - this->lastZOrderScanAt) < 4500) return;
+	this->zOrderDirty = false;
+	this->lastZOrderScanAt = now;
 
 	QSet<WinId> tiledSet;
 	for (auto it = this->wins.cbegin(); it != this->wins.cend(); ++it) {
@@ -1821,7 +1833,6 @@ void Manager::keepUntiledAboveTiles() {
 		    !fsMonitors.contains(st->key.monitor))
 			tiledSet.insert(toId(it.key()));
 	}
-	if (tiledSet.isEmpty()) return;
 
 	QSet<WinId> untiledSet;
 	for (HWND eh: this->elevatedSkipped) {
@@ -1835,25 +1846,113 @@ void Manager::keepUntiledAboveTiles() {
 		    !(GetWindowLongPtrW(it.key(), GWL_EXSTYLE) & WS_EX_TOPMOST))
 			untiledSet.insert(toId(it.key()));
 	}
+
+	QSet<HWND> panelHwnds;
+	if (auto* gui = qobject_cast<QGuiApplication*>(QCoreApplication::instance())) {
+		for (QWindow* qw: gui->topLevelWindows()) {
+			if (!qw || !qw->isVisible()) continue;
+			HWND ph = reinterpret_cast<HWND>(qw->winId());
+			if (!ph || !IsWindow(ph)) continue;
+			const bool isPanel = (GetWindowLongPtrW(ph, GWL_EXSTYLE) & WS_EX_TOOLWINDOW) != 0 || qw->property("_dsRenderLayer").isValid();
+			if (isPanel) panelHwnds.insert(ph);
+		}
+	}
+
+	HWND fgNow = GetForegroundWindow();
+	HWND fgRootNow = fgNow ? GetAncestor(fgNow, GA_ROOT) : nullptr;
+	DWORD fgPidNow = 0;
+	if (fgRootNow) GetWindowThreadProcessId(fgRootNow, &fgPidNow);
+
 	struct ScanCtx {
 		const QHash<HWND, Managed>* wins;
+		const QSet<HWND>* panelHwnds;
+		DWORD selfPid;
+		QString appDir;
+		HWND fgRoot;
+		DWORD fgPid;
 		int curWs;
 		QSet<WinId>* untiled;
+		QHash<DWORD, bool> studioPids;
 		QList<WinId> zOrder;
-	} sctx {&this->wins, cur, &untiledSet, {}};
+		QList<WinId> topmostZOrder;
+		QSet<WinId> panelTopmostSet;
+		QList<HWND> panelTopmostList;
+		QSet<WinId> protectedTopSet;
+		QSet<WinId> managedTopmostSet;
+		QList<HWND> protectedNonTopmost;
+
+		bool isStudioPid(DWORD pid) {
+			if (!pid) return false;
+			if (auto it = this->studioPids.constFind(pid); it != this->studioPids.constEnd()) return *it;
+			bool match = false;
+			if (HANDLE p = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid)) {
+				wchar_t path[MAX_PATH] {};
+				DWORD sz = MAX_PATH;
+				if (QueryFullProcessImageNameW(p, 0, path, &sz)) {
+					auto exe = QString::fromWCharArray(path, sz);
+					match = QFileInfo(exe).completeBaseName().compare(QStringLiteral("studio"), Qt::CaseInsensitive) == 0 &&
+					        isDesktopStudioExe(exe, this->appDir);
+				}
+				CloseHandle(p);
+			}
+			this->studioPids.insert(pid, match);
+			return match;
+		}
+	} sctx {&this->wins, &panelHwnds, GetCurrentProcessId(), QCoreApplication::applicationDirPath(), fgRootNow, fgPidNow, cur, &untiledSet};
+
 	EnumWindows(
 	    [](HWND h, LPARAM raw) -> BOOL {
 		    auto* s = reinterpret_cast<ScanCtx*>(raw);
 		    if (!IsWindowVisible(h) || IsIconic(h)) return TRUE;
 		    auto ex = GetWindowLongPtrW(h, GWL_EXSTYLE);
-		    if (ex & WS_EX_TOPMOST) return TRUE;
-		    s->zOrder.append(reinterpret_cast<WinId>(h));
+		    DWORD pid = 0;
+		    GetWindowThreadProcessId(h, &pid);
+		    const WinId wid = reinterpret_cast<WinId>(h);
+		    if (ex & WS_EX_TOPMOST) {
+			    if (pid == s->selfPid) {
+				    if (s->panelHwnds->contains(h)) {
+					    s->panelTopmostSet.insert(wid);
+					    s->panelTopmostList.append(h);
+					    s->topmostZOrder.append(wid);
+				    } else if (!(ex & WS_EX_TOOLWINDOW) && !(ex & WS_EX_NOACTIVATE)) {
+					    DWORD cloaked = 0;
+					    if (FAILED(DwmGetWindowAttribute(h, DWMWA_CLOAKED, &cloaked, sizeof(cloaked))) || cloaked == 0) {
+						    s->protectedTopSet.insert(wid);
+						    s->topmostZOrder.append(wid);
+					    }
+				    }
+			    } else if (s->wins->contains(h)) {
+				    s->managedTopmostSet.insert(wid);
+				    s->topmostZOrder.append(wid);
+			    } else if (!(ex & WS_EX_TOOLWINDOW) && !(ex & WS_EX_NOACTIVATE) && s->isStudioPid(pid)) {
+				    DWORD cloaked = 0;
+				    if (FAILED(DwmGetWindowAttribute(h, DWMWA_CLOAKED, &cloaked, sizeof(cloaked))) || cloaked == 0) {
+					    s->protectedTopSet.insert(wid);
+					    s->topmostZOrder.append(wid);
+				    }
+			    }
+			    return TRUE;
+		    }
+		    s->zOrder.append(wid);
 		    if (s->wins->contains(h) || (ex & WS_EX_TOOLWINDOW) || (ex & WS_EX_NOACTIVATE)) return TRUE;
 		    DWORD cloaked = 0;
 		    if (SUCCEEDED(DwmGetWindowAttribute(h, DWMWA_CLOAKED, &cloaked, sizeof(cloaked))) && cloaked != 0) return TRUE;
+		    if (pid == s->selfPid) {
+			    if (!s->panelHwnds->contains(h)) {
+				    s->protectedNonTopmost.append(h);
+				    s->untiled->insert(wid);
+			    }
+			    return TRUE;
+		    }
+		    if (s->isStudioPid(pid)) {
+			    s->untiled->insert(wid);
+			    const bool studioDialogActive = s->fgRoot && (GetWindow(s->fgRoot, GW_OWNER) == h || s->fgPid == pid);
+			    if (!studioDialogActive) s->protectedNonTopmost.append(h);
+			    return TRUE;
+		    }
 		    HWND owner = GetWindow(h, GW_OWNER);
 		    if (owner && s->wins->contains(owner)) {
-			    s->untiled->insert(reinterpret_cast<WinId>(h));
+			    s->untiled->insert(wid);
 			    return TRUE;
 		    }
 		    wchar_t cls[64] {};
@@ -1861,12 +1960,48 @@ void Manager::keepUntiledAboveTiles() {
 		    auto c = QString::fromWCharArray(cls);
 		    if (c == "#32770" || c == "OperationStatusWindow") {
 			    int ws = DesktopModel::instance()->workspaceOf(reinterpret_cast<quintptr>(h));
-			    if (ws <= 0 || ws == s->curWs) s->untiled->insert(reinterpret_cast<WinId>(h));
+			    if (ws <= 0 || ws == s->curWs) s->untiled->insert(wid);
 		    }
 		    return TRUE;
 	    },
 	    reinterpret_cast<LPARAM>(&sctx)
 	);
+
+	// Keep Nexus (ownProcess FloatingWindow) and Studio.exe promoted above managed windows,
+	// while keeping topmost PanelWindows above both.
+	for (auto it = sctx.protectedNonTopmost.crbegin(); it != sctx.protectedNonTopmost.crend(); ++it) {
+		HWND ph = *it;
+		if (SetWindowPos(ph, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER)) {
+			const WinId pwid = toId(ph);
+			sctx.protectedTopSet.insert(pwid);
+			sctx.topmostZOrder.prepend(pwid);
+		}
+	}
+
+	WinId lowestProtected = 0;
+	auto managedAboveProtected = policy::tilesAboveLowestUntiled(sctx.topmostZOrder, sctx.managedTopmostSet, sctx.protectedTopSet, &lowestProtected);
+	if (lowestProtected && !managedAboveProtected.isEmpty()) {
+		HWND anchor = toHwnd(lowestProtected);
+		for (WinId mw: managedAboveProtected) {
+			HWND mh = toHwnd(mw);
+			auto mit = this->wins.find(mh);
+			if (mit != this->wins.end() && mit->viaHelper) continue;
+			if (SetWindowPos(mh, anchor, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_ASYNCWINDOWPOS))
+				anchor = mh;
+		}
+	}
+
+	QSet<WinId> belowPanels = sctx.protectedTopSet;
+	belowPanels.unite(sctx.managedTopmostSet);
+	WinId lowestPanel = 0;
+	auto abovePanels = policy::tilesAboveLowestUntiled(sctx.topmostZOrder, belowPanels, sctx.panelTopmostSet, &lowestPanel);
+	if (promotedAny || !sctx.protectedNonTopmost.isEmpty() || !abovePanels.isEmpty()) {
+		for (auto it = sctx.panelTopmostList.crbegin(); it != sctx.panelTopmostList.crend(); ++it) {
+			SetWindowPos(*it, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+		}
+	}
+
+	if (tiledSet.isEmpty()) return;
 	WinId lowestUntiled = 0;
 	auto tilesAbove = policy::tilesAboveLowestUntiled(sctx.zOrder, tiledSet, untiledSet, &lowestUntiled);
 	if (!lowestUntiled || tilesAbove.isEmpty()) return;
@@ -2339,7 +2474,7 @@ void Manager::checkHoverHealth() {
 	this->lastHealthPos = pt;
 	if (!moved || this->drag.h) return;
 	// If UIPI or a transient transition suppressed WH_MOUSE_LL, schedule hover directly too.
-	if (!this->hoverTimer.isActive()) this->hoverTimer.start();
+	if (!this->hoverTimer.isActive()) this->hoverTimer.start(80);
 	auto now = this->clock.elapsed();
 	// The pointer moved in the last 2 s, yet no hover report came in for longer: the hook is gone
 	// (Windows removes a low-level hook after a callback timeout) or the coalescing flag is stuck.
@@ -2354,6 +2489,8 @@ void Manager::checkHoverHealth() {
 
 void Manager::checkHover() {
 	if (!this->started || !policy::followMouseEnabled(this->cfg.followMouse)) return;
+	this->hoverTimer.setInterval(80);
+	if (DesktopModel::instance()->isSwitchRecent(320)) return;
 	policy::HoverInput in;
 	in.dragOrMoveSize = this->drag.h || this->moveSizeWnd;
 	for (int vk: {VK_LBUTTON, VK_RBUTTON, VK_MBUTTON, VK_XBUTTON1, VK_XBUTTON2})
@@ -2427,6 +2564,7 @@ void Manager::checkHover() {
 		if (!in.underIsForeground && !in.buttonsHeld && !in.dragOrMoveSize && !in.nothingUnder) this->hoverLog(why, root, false);
 		return;
 	}
+	const bool alreadyFg = (fgRoot == root) || (this->effectiveActiveHwnd() == root);
 	const char* how = "";
 	bool ok = false;
 	if (it->viaHelper) {
@@ -2440,7 +2578,7 @@ void Manager::checkHover() {
 		return;
 	}
 	this->hoverLog(QString("focused (%1)").arg(how).toUtf8().constData(), root, false);
-	this->refreshBordersForFocus();
+	if (!alreadyFg) this->refreshBordersForFocus();
 }
 
 void Manager::onMoveSize(DWORD event, HWND h) {
@@ -2499,7 +2637,9 @@ LRESULT Manager::onMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 	case MouseDragHook::HoverMsg:
 		MouseDragHook::instance().hoverHandled();
 		this->lastHoverMsg = this->clock.elapsed();
-		this->hoverTimer.start(); // restarts: fires once the pointer rests
+		if (!this->hoverTimer.isActive() || !DesktopModel::instance()->isSwitchRecent(320)) {
+			this->hoverTimer.start(80); // restarts: fires once the pointer rests
+		}
 		return 0;
 	case WM_SETTINGCHANGE:
 		if (wp == SPI_SETWORKAREA) this->markAllDirty();

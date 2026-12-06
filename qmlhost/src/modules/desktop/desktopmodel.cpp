@@ -24,6 +24,22 @@ namespace qmlhost::desktop {
 namespace {
 
 DesktopModel* gModel = nullptr; // NOLINT
+UINT gMsgTaskbarCreated = 0;   // NOLINT
+
+LRESULT CALLBACK desktopEventWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+	if (msg == WM_NCCREATE) {
+		auto* cs = reinterpret_cast<CREATESTRUCTW*>(lp);
+		SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(cs->lpCreateParams));
+		return TRUE;
+	}
+	if (gMsgTaskbarCreated && msg == gMsgTaskbarCreated) {
+		if (auto* model = reinterpret_cast<DesktopModel*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA))) {
+			model->handleTaskbarCreated();
+		}
+		return 0;
+	}
+	return DefWindowProcW(hwnd, msg, wp, lp);
+}
 
 void CALLBACK winEventProc(HWINEVENTHOOK /*hook*/, DWORD event, HWND hwnd, LONG idObject, LONG idChild,
                            DWORD /*thread*/, DWORD /*time*/) {
@@ -89,8 +105,17 @@ DesktopModel* DesktopModel::instance() {
 DesktopModel::DesktopModel(QObject* parent): QObject(parent) {
 	this->windowsTimer.setSingleShot(true);
 	QObject::connect(&this->windowsTimer, &QTimer::timeout, this, &DesktopModel::refreshWindows);
+	this->wsFallbackTimer.setSingleShot(true);
+	QObject::connect(&this->wsFallbackTimer, &QTimer::timeout, this, &DesktopModel::refreshWorkspaces);
+	this->explorerReconnectTimer.setSingleShot(true);
+	this->explorerReconnectTimer.setInterval(300);
+	QObject::connect(&this->explorerReconnectTimer, &QTimer::timeout, this, &DesktopModel::handleExplorerRestarted);
 	if (fakeData()) this->initFake();
 	else this->initLive();
+}
+
+bool DesktopModel::isSwitchRecent(qint64 windowMs) const {
+	return this->mLastSwitchTimer.isValid() && this->mLastSwitchTimer.elapsed() < windowMs;
 }
 
 QString DesktopModel::backendKind() const {
@@ -140,6 +165,7 @@ void DesktopModel::initLive() {
 	this->backend = createWorkspaceBackend(&this->mStatus);
 	qCInfo(logDesktop).noquote() << "workspaces:" << this->mStatus;
 	this->backend->onChanged = [this] {
+		this->wsFallbackTimer.stop();
 		this->refreshWorkspaces();
 		this->scheduleWindows(10);
 	};
@@ -149,6 +175,16 @@ void DesktopModel::initLive() {
 	this->refreshWindows();
 	this->updateActive(reinterpret_cast<quintptr>(GetForegroundWindow()));
 	if (!renderMode()) LaunchFollow::instance()->attach(this);
+
+	// Top-level (non-HWND_MESSAGE) hidden window to receive Explorer's TaskbarCreated broadcast.
+	if (!gMsgTaskbarCreated) gMsgTaskbarCreated = RegisterWindowMessageW(L"TaskbarCreated");
+	WNDCLASSW wc {};
+	wc.lpfnWndProc = desktopEventWndProc;
+	wc.hInstance = GetModuleHandleW(nullptr);
+	wc.lpszClassName = L"DesktopStudio.QmlHost.DesktopModelEvents";
+	RegisterClassW(&wc);
+	this->mEventHwnd = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, wc.lpszClassName, L"", WS_POPUP,
+	                                   0, 0, 0, 0, nullptr, nullptr, wc.hInstance, this);
 
 	struct Range {
 		DWORD min, max;
@@ -166,6 +202,14 @@ void DesktopModel::initLive() {
 	}
 	if (QCoreApplication::instance()) {
 		onShutdown(this, [this] {
+			this->windowsTimer.stop();
+			this->wsFallbackTimer.stop();
+			this->explorerReconnectTimer.stop();
+			if (this->mEventHwnd) {
+				auto* w = static_cast<HWND>(this->mEventHwnd);
+				this->mEventHwnd = nullptr;
+				if (IsWindow(w)) DestroyWindow(w);
+			}
 			for (auto* h: this->hooks) UnhookWinEvent(static_cast<HWINEVENTHOOK>(h));
 			this->hooks.clear();
 			gModel = nullptr;
@@ -179,6 +223,20 @@ void DesktopModel::initLive() {
 		QObject::connect(qGuiApp, &QGuiApplication::screenAdded, this, refresh);
 		QObject::connect(qGuiApp, &QGuiApplication::screenRemoved, this, refresh);
 	}
+}
+
+void DesktopModel::onTaskbarCreated() {
+	if (this->mFake) return;
+	this->explorerReconnectTimer.start(300);
+}
+
+void DesktopModel::handleExplorerRestarted() {
+	if (this->mFake || !this->backend) return;
+	qCInfo(logDesktop) << "TaskbarCreated received; reconnecting virtual desktop backend";
+	this->backend->reconnect();
+	emit this->explorerRestarted();
+	this->refreshWorkspaces();
+	this->refreshWindows();
 }
 
 void DesktopModel::scheduleWindows(int ms) {
@@ -564,6 +622,7 @@ bool DesktopModel::ensureWorkspace(int id) {
 bool DesktopModel::switchWorkspace(int id) {
 	if (!this->actionsAllowed("workspace switch")) return false;
 	if (!this->ensureWorkspace(id)) return false;
+	this->mLastSwitchTimer.restart();
 	if (this->mFake) {
 		if (id == this->mCurrent) return true;
 		this->mCurrent = id;
@@ -574,19 +633,22 @@ bool DesktopModel::switchWorkspace(int id) {
 		return true;
 	}
 	LaunchFollow::cancel();
-	const int fromId = this->liveCurrentWorkspace();
-	bool ok = false;
-	if (fromId > 0 && fromId != id && DesktopSwitchAnimator::instance().shouldAnimate()) {
-		ok = DesktopSwitchAnimator::instance().switchWithAnimation(fromId, id, this->backend.get(), [this] {
-			this->refreshWorkspaces();
-			this->refreshWindows();
-		});
-	} else {
-		ok = this->backend->switchTo(id);
-		if (ok) this->refreshWorkspaces();
-	}
-	QTimer::singleShot(60, this, [this] { this->refreshWorkspaces(); });
-	return ok;
+	const int fromId = this->mCurrent;
+	const bool animate = (fromId != id) && DesktopSwitchAnimator::instance().shouldAnimate();
+	const bool ok = DesktopSwitchAnimator::instance().switchWithAnimation(fromId, id, this->backend.get(), [this, id] {
+		if (id != this->mCurrent) {
+			this->mCurrent = id;
+			auto name = this->workspaceName(id);
+			emit this->rawEvent("workspace", name);
+			emit this->rawEvent("workspacev2", QString("%1,%2").arg(id).arg(name));
+			emit this->currentWorkspaceChanged();
+		}
+	});
+	if (!ok) return false;
+	this->windowsTimer.stop();
+	this->scheduleWindows(animate ? 140 : 40);
+	this->wsFallbackTimer.start(animate ? 320 : 80);
+	return true;
 }
 
 bool DesktopModel::pinWindow(quintptr hwnd) {

@@ -20,11 +20,51 @@
 #include <functional>
 
 #include <qjsonobject.h>
+#include <qlist.h>
 #include <qstring.h>
 
 class QObject;
 
 namespace qmlhost::perf {
+
+struct AdapterDesc {
+	int index = -1;
+	quint32 luidLow = 0;
+	qint32 luidHigh = 0;
+	QString name;
+	quint64 dedicatedVram = 0;
+};
+
+struct DxgiProbeResult {
+	int minIdx = -1;
+	int highIdx = -1;
+	quint32 minLuidLow = 0;
+	qint32 minLuidHigh = 0;
+	quint32 highLuidLow = 0;
+	qint32 highLuidHigh = 0;
+	QString minName;
+	QString highName;
+	bool haveDistinctDiscrete = false;
+};
+
+// Pure adapter classification (immune to UserGpuPreferences poisoning via DedicatedVideoMemory fallback).
+DxgiProbeResult classifyAdapters(
+    const QList<AdapterDesc>& hwAdapters,
+    bool havePrefMin,
+    quint32 prefMinLow,
+    qint32 prefMinHigh,
+    bool havePrefHigh,
+    quint32 prefHighLow,
+    qint32 prefHighHigh);
+
+// Pure FPS cap policy calculation (used by runtime and self-tests).
+int computeWantedFps(
+    int envFps,
+    int cfgFpsCap,
+    int panelRefresh,
+    bool batterySaver,
+    bool activeDiscrete,
+    QString* why = nullptr);
 
 // Before the QGuiApplication exists. Sets QT_D3D_ADAPTER_INDEX to the chosen adapter
 // (QMLHOST_GPU override, or gpu-mode.json / layout.json "gpuMode": "igpu" | "dgpu" with automatic
@@ -38,6 +78,9 @@ void installGpuWatch();
 // --run, after the QGuiApplication exists: frame counters, idle governor, Windows display /
 // session / full-screen state. reportSeconds > 0 logs the frame report at info level.
 void installRun(int reportSeconds);
+
+// Marks recent user input so interactive animations are not throttled by FramePacer.
+void noteUserInput();
 
 // Idle governor (also used by the render probe and the self-test).
 void ensureGovernor();
@@ -53,6 +96,7 @@ QJsonObject idleProbe(int ms, const std::function<void(int)>& step);
 // Self-test: an animation started after the frame-capped driver sat idle plays from its start.
 bool driverRestartCheck(QString* detail);
 bool gpuAdapterCheck(QString* detail);
+bool noteUserInputCheck(QString* detail);
 
 // "Type #id @file.qml:line" for log lines.
 QString describe(const QObject* o);

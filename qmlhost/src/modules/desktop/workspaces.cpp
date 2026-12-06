@@ -113,6 +113,14 @@ void release(T*& p) {
 	p = nullptr;
 }
 
+bool isComDisconnected(HRESULT hr) {
+	return hr == static_cast<HRESULT>(RPC_S_SERVER_UNAVAILABLE) ||
+	       hr == RPC_E_DISCONNECTED ||
+	       hr == CO_E_OBJNOTCONNECTED ||
+	       hr == HRESULT_FROM_WIN32(RPC_S_SERVER_UNAVAILABLE) ||
+	       hr == HRESULT_FROM_WIN32(RPC_S_CALL_FAILED);
+}
+
 QByteArray guidKey(const GUID& g) {
 	wchar_t buf[64];
 	StringFromGUID2(g, buf, 64);
@@ -175,7 +183,7 @@ public:
 	QList<WorkspaceInfo> workspaces() override { return {WorkspaceInfo {1, "1", "single"}}; }
 	int current() override { return 1; }
 	int windowWorkspace(HWND /*hwnd*/) override { return 1; }
-	bool switchTo(int id) override { return id == 1; }
+	bool switchTo(int id, bool /*animate*/ = false) override { return id == 1; }
 	bool moveWindow(HWND /*hwnd*/, int id) override { return id == 1; }
 
 private:
@@ -190,78 +198,20 @@ public:
 		auto hr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
 		this->comInit = SUCCEEDED(hr); // S_FALSE counts; RPC_E_CHANGED_MODE (MTA) is fine too
 
-		auto build = windowsBuild();
-		if (build < 22621) {
-			*why = QString("Windows build %1 predates the supported virtual desktop interfaces").arg(build);
+		this->build = windowsBuild();
+		if (this->build < 22621) {
+			*why = QString("Windows build %1 predates the supported virtual desktop interfaces").arg(this->build);
 			return false;
 		}
-		hr = CoCreateInstance(CLSID_VirtualDesktopManager, nullptr, CLSCTX_ALL, IID_PPV_ARGS(&this->pub));
-		if (FAILED(hr)) {
-			*why = QString("IVirtualDesktopManager unavailable (0x%1)").arg(static_cast<quint32>(hr), 8, 16, QChar('0'));
-			return false;
-		}
-		hr = CoCreateInstance(kClsidImmersiveShell, nullptr, CLSCTX_LOCAL_SERVER, IID_IServiceProvider,
-		                      reinterpret_cast<void**>(&this->shell));
-		if (FAILED(hr)) {
-			*why = QString("ImmersiveShell unavailable (0x%1; is Explorer running?)").arg(static_cast<quint32>(hr), 8, 16, QChar('0'));
-			return false;
-		}
-		for (const auto& set: kIidSets) {
-			if (build < set.minBuild) continue;
-			IVDManagerInternal* m = nullptr;
-			if (FAILED(this->shell->QueryService(kClsidVDManagerInternal, set.manager, reinterpret_cast<void**>(&m))) || !m)
-				continue;
-			// Verify the layout: GetCount and GetDesktops must agree and yield IVirtualDesktop objects.
-			UINT count = 0;
-			IObjectArray* arr = nullptr;
-			UINT arrCount = 0;
-			IVDesktop* first = nullptr;
-			bool ok = SUCCEEDED(m->GetCount(&count)) && SUCCEEDED(m->GetDesktops(&arr)) && arr &&
-			          SUCCEEDED(arr->GetCount(&arrCount)) && arrCount == count && count >= 1 &&
-			          SUCCEEDED(arr->GetAt(0, kIidVirtualDesktop, reinterpret_cast<void**>(&first))) && first;
-			release(first);
-			release(arr);
-			if (!ok) {
-				m->Release();
-				continue;
-			}
-			this->manager = m;
-			this->set = &set;
-			break;
-		}
-		if (!this->manager) {
-			*why = QString("virtual desktop interfaces unknown on build %1").arg(build);
-			return false;
-		}
-		this->shell->QueryService(kIidViewCollection, kIidViewCollection, reinterpret_cast<void**>(&this->views));
-		this->shell->QueryService(kClsidVDPinnedApps, kIidVDPinnedApps, reinterpret_cast<void**>(&this->pinnedApps));
-
-		// Events: register a sink; fall back to polling when that is refused.
 		this->relay = new QObject();
-		auto* relayPtr = this->relay;
-		auto* self = this;
-		auto trampoline = [relayPtr, self] {
-			QMetaObject::invokeMethod(relayPtr, [self] { self->scheduleChanged(); }, Qt::QueuedConnection);
-		};
-		if (SUCCEEDED(this->shell->QueryService(kClsidVDNotificationService, kIidNotificationService,
-		                                        reinterpret_cast<void**>(&this->notifyService))) &&
-		    this->notifyService) {
-			auto* sink = new NotifySink {kSinkVtbl};
-			sink->iid = this->set->notification;
-			sink->changed = trampoline;
-			if (SUCCEEDED(this->notifyService->Register(reinterpret_cast<IUnknown*>(sink), &this->cookie)) && this->cookie) {
-				this->sink = sink;
-			} else {
-				sinkRelease(sink);
-				this->cookie = 0;
-			}
-		}
 		this->debounce = new QTimer(this->relay);
 		this->debounce->setSingleShot(true);
 		this->debounce->setInterval(40);
+		auto* self = this;
 		QObject::connect(this->debounce, &QTimer::timeout, this->relay, [self] {
 			if (self->onChanged) self->onChanged();
 		});
+		if (!this->acquireInterfaces(why)) return false;
 		if (!this->sink) {
 			// Poll the current desktop and the count instead.
 			this->poll = new QTimer(this->relay);
@@ -271,12 +221,34 @@ public:
 		}
 		if (QCoreApplication::instance()) {
 			onShutdown(this->relay, [self] {
+				self->shuttingDown = true;
 				self->unregister();
 			});
 		}
-		this->statusText = QString("virtual desktops via %1 interfaces, %2").arg(this->set->label)
-		                       .arg(this->sink ? "change notifications" : "polling (notification sink refused)");
 		*why = this->statusText;
+		return true;
+	}
+
+	bool reconnect() override {
+		if (this->shuttingDown || !this->relay) return false;
+		this->releaseCom();
+		QString why;
+		if (!this->acquireInterfaces(&why)) {
+			qCWarning(logDesktop).noquote() << "virtual desktop reconnect failed:" << why;
+			return false;
+		}
+		if (this->sink) {
+			if (this->poll) this->poll->stop();
+		} else {
+			if (!this->poll) {
+				this->poll = new QTimer(this->relay);
+				this->poll->setInterval(750);
+				auto* self = this;
+				QObject::connect(this->poll, &QTimer::timeout, this->relay, [self] { self->pollOnce(); });
+			}
+			this->poll->start();
+		}
+		qCInfo(logDesktop).noquote() << "virtual desktop reconnected:" << this->statusText;
 		return true;
 	}
 
@@ -284,34 +256,47 @@ public:
 	[[nodiscard]] QString status() const override { return this->statusText; }
 
 	QList<WorkspaceInfo> workspaces() override {
-		QList<WorkspaceInfo> out;
-		IObjectArray* arr = nullptr;
-		if (FAILED(this->manager->GetDesktops(&arr)) || !arr) return this->cached;
-		UINT n = 0;
-		arr->GetCount(&n);
-		for (UINT i = 0; i < n; i++) {
-			IVDesktop* d = nullptr;
-			if (FAILED(arr->GetAt(i, kIidVirtualDesktop, reinterpret_cast<void**>(&d))) || !d) continue;
-			GUID id {};
-			d->GetId(&id);
-			HSTRING name = nullptr;
-			QString text;
-			if (SUCCEEDED(d->GetName(&name))) text = hstringText(name);
-			if (name) WindowsDeleteString(name);
-			d->Release();
-			WorkspaceInfo w;
-			w.id = static_cast<int>(i) + 1;
-			w.name = text.trimmed().isEmpty() ? QString::number(w.id) : text;
-			w.key = guidKey(id);
-			out.append(w);
+		for (int attempt = 0; attempt < 2; ++attempt) {
+			if (!this->manager && !this->reconnect()) return this->cached;
+			IObjectArray* arr = nullptr;
+			HRESULT hr = this->manager->GetDesktops(&arr);
+			if (FAILED(hr) || !arr) {
+				if (arr) arr->Release();
+				if (attempt == 0 && isComDisconnected(hr) && this->reconnect()) continue;
+				return this->cached;
+			}
+			QList<WorkspaceInfo> out;
+			UINT n = 0;
+			arr->GetCount(&n);
+			for (UINT i = 0; i < n; i++) {
+				IVDesktop* d = nullptr;
+				if (FAILED(arr->GetAt(i, kIidVirtualDesktop, reinterpret_cast<void**>(&d))) || !d) continue;
+				GUID id {};
+				d->GetId(&id);
+				HSTRING name = nullptr;
+				QString text;
+				if (SUCCEEDED(d->GetName(&name))) text = hstringText(name);
+				if (name) WindowsDeleteString(name);
+				d->Release();
+				WorkspaceInfo w;
+				w.id = static_cast<int>(i) + 1;
+				w.name = text.trimmed().isEmpty() ? QString::number(w.id) : text;
+				w.key = guidKey(id);
+				out.append(w);
+			}
+			arr->Release();
+			this->cached = out;
+			return out;
 		}
-		arr->Release();
-		this->cached = out;
-		return out;
+		return this->cached;
 	}
 
 	int current() override {
-		auto key = this->currentKey();
+		HRESULT hr = S_OK;
+		auto key = this->currentKey(&hr);
+		if (FAILED(hr) && isComDisconnected(hr) && this->reconnect()) {
+			key = this->currentKey(&hr);
+		}
 		if (this->cached.isEmpty()) this->workspaces();
 		for (const auto& w: this->cached)
 			if (w.key == key) return w.id;
@@ -322,6 +307,7 @@ public:
 	}
 
 	int windowWorkspace(HWND hwnd) override {
+		if (!this->pub) return kWorkspaceQueryFailed;
 		GUID id {};
 		if (FAILED(this->pub->GetWindowDesktopId(hwnd, &id))) return kWorkspaceQueryFailed;
 		if (IsEqualGUID(id, GUID_NULL)) {
@@ -348,86 +334,238 @@ public:
 	}
 
 	bool pinWindow(HWND hwnd) override {
-		if (!this->pinnedApps || !this->views || !hwnd || !IsWindow(hwnd)) return false;
-		IUnknown* view = nullptr;
-		if (FAILED(this->views->GetViewForHwnd(hwnd, &view)) || !view) return false;
-		BOOL already = FALSE;
-		bool ok = (SUCCEEDED(this->pinnedApps->IsViewPinned(view, &already)) && already)
-		       || SUCCEEDED(this->pinnedApps->PinView(view));
-		view->Release();
-		return ok;
+		if (!hwnd || !IsWindow(hwnd)) return false;
+		for (int attempt = 0; attempt < 2; ++attempt) {
+			if ((!this->pinnedApps || !this->views) && !this->reconnect()) return false;
+			if (!this->pinnedApps || !this->views) return false;
+			IUnknown* view = nullptr;
+			HRESULT hr = this->views->GetViewForHwnd(hwnd, &view);
+			if (FAILED(hr) || !view) {
+				if (attempt == 0 && isComDisconnected(hr) && this->reconnect()) continue;
+				return false;
+			}
+			BOOL already = FALSE;
+			hr = this->pinnedApps->IsViewPinned(view, &already);
+			bool ok = SUCCEEDED(hr) && already;
+			if (!ok && (!FAILED(hr) || !isComDisconnected(hr))) {
+				hr = this->pinnedApps->PinView(view);
+				ok = SUCCEEDED(hr);
+			}
+			view->Release();
+			if (!ok && attempt == 0 && isComDisconnected(hr) && this->reconnect()) continue;
+			return ok;
+		}
+		return false;
 	}
 
 	bool moveWindowToCurrentDesktop(HWND hwnd) override {
 		if (!hwnd || !IsWindow(hwnd)) return false;
-		IVDesktop* cur = nullptr;
-		if (FAILED(this->manager->GetCurrentDesktop(&cur)) || !cur) return false;
-		GUID curId {};
-		cur->GetId(&curId);
-		bool ok = SUCCEEDED(this->pub->MoveWindowToDesktop(hwnd, curId));
-		if (this->views) {
-			IUnknown* view = nullptr;
-			if (SUCCEEDED(this->views->GetViewForHwnd(hwnd, &view)) && view) {
-				ok = SUCCEEDED(this->manager->MoveViewToDesktop(view, cur)) || ok;
-				view->Release();
+		for (int attempt = 0; attempt < 2; ++attempt) {
+			if ((!this->manager || !this->pub) && !this->reconnect()) return false;
+			IVDesktop* cur = nullptr;
+			HRESULT hr = this->manager->GetCurrentDesktop(&cur);
+			if (FAILED(hr) || !cur) {
+				if (attempt == 0 && isComDisconnected(hr) && this->reconnect()) continue;
+				return false;
 			}
+			GUID curId {};
+			cur->GetId(&curId);
+			HRESULT hrPub = this->pub->MoveWindowToDesktop(hwnd, curId);
+			bool ok = SUCCEEDED(hrPub);
+			HRESULT hrView = S_OK;
+			if (this->views) {
+				IUnknown* view = nullptr;
+				hrView = this->views->GetViewForHwnd(hwnd, &view);
+				if (SUCCEEDED(hrView) && view) {
+					hrView = this->manager->MoveViewToDesktop(view, cur);
+					ok = SUCCEEDED(hrView) || ok;
+					view->Release();
+				}
+			}
+			cur->Release();
+			if (!ok && attempt == 0 && (isComDisconnected(hrPub) || isComDisconnected(hrView)) && this->reconnect()) continue;
+			return ok;
 		}
-		cur->Release();
-		return ok;
+		return false;
 	}
 
-	bool switchTo(int id) override {
-		auto* d = this->desktopAt(id);
-		if (!d) return false;
-		auto ok = SUCCEEDED(this->manager->SwitchDesktop(d));
-		d->Release();
-		return ok;
+	bool switchTo(int id, bool animate = false) override {
+		for (int attempt = 0; attempt < 2; ++attempt) {
+			if (!this->manager && !this->reconnect()) return false;
+			HRESULT hr = S_OK;
+			auto* d = this->desktopAt(id, &hr);
+			if (!d) {
+				if (attempt == 0 && isComDisconnected(hr) && this->reconnect()) continue;
+				return false;
+			}
+			hr = E_FAIL;
+			bool triedAnim = false;
+			if (animate && this->set != nullptr) {
+				// IVirtualDesktopManagerInternal::SwitchDesktopWithAnimation: slot 22 on 26100+, slot 21 on 22621+
+				const int slot = this->set->minBuild >= 26100 ? 22 : (this->set->minBuild >= 22621 ? 21 : -1);
+				if (slot >= 0) {
+					triedAnim = true;
+					using SwitchAnimFn = HRESULT(STDMETHODCALLTYPE*)(IVDManagerInternal*, IVDesktop*);
+					auto fn = reinterpret_cast<SwitchAnimFn>((*reinterpret_cast<void***>(this->manager))[slot]);
+					hr = fn(this->manager, d);
+				}
+			}
+			if (!triedAnim || (FAILED(hr) && !isComDisconnected(hr))) {
+				hr = this->manager->SwitchDesktop(d);
+			}
+			d->Release();
+			if (FAILED(hr) && attempt == 0 && isComDisconnected(hr) && this->reconnect()) continue;
+			return SUCCEEDED(hr);
+		}
+		return false;
 	}
 
 	bool moveWindow(HWND hwnd, int id) override {
-		if (!this->views) return false;
-		auto* d = this->desktopAt(id);
-		if (!d) return false;
-		IUnknown* view = nullptr;
-		bool ok = false;
-		if (SUCCEEDED(this->views->GetViewForHwnd(hwnd, &view)) && view) {
-			ok = SUCCEEDED(this->manager->MoveViewToDesktop(view, d));
-			view->Release();
+		for (int attempt = 0; attempt < 2; ++attempt) {
+			if ((!this->manager || !this->views) && !this->reconnect()) return false;
+			if (!this->views) return false;
+			HRESULT hr = S_OK;
+			auto* d = this->desktopAt(id, &hr);
+			if (!d) {
+				if (attempt == 0 && isComDisconnected(hr) && this->reconnect()) continue;
+				return false;
+			}
+			IUnknown* view = nullptr;
+			hr = this->views->GetViewForHwnd(hwnd, &view);
+			if (SUCCEEDED(hr) && view) {
+				hr = this->manager->MoveViewToDesktop(view, d);
+				view->Release();
+			}
+			d->Release();
+			if (FAILED(hr) && attempt == 0 && isComDisconnected(hr) && this->reconnect()) continue;
+			return SUCCEEDED(hr);
 		}
-		d->Release();
-		return ok;
+		return false;
 	}
 
 	bool createWorkspace() override {
-		// IVirtualDesktopManagerInternal::CreateDesktop is slot 11 only in the 24H2+ layout
-		// (after SwitchDesktopAndMoveForegroundView); other layouts are not called.
-		if (!this->set || this->set->minBuild < 26100) return false;
-		UINT before = 0;
-		if (FAILED(this->manager->GetCount(&before))) return false;
-		using CreateFn = HRESULT(STDMETHODCALLTYPE*)(IVDManagerInternal*, IVDesktop**);
-		auto fn = reinterpret_cast<CreateFn>((*reinterpret_cast<void***>(this->manager))[11]);
-		IVDesktop* d = nullptr;
-		auto hr = fn(this->manager, &d);
-		if (d) d->Release();
-		UINT after = 0;
-		bool ok = SUCCEEDED(hr) && SUCCEEDED(this->manager->GetCount(&after)) && after == before + 1;
-		if (ok) this->workspaces();
-		return ok;
+		for (int attempt = 0; attempt < 2; ++attempt) {
+			if (!this->manager && !this->reconnect()) return false;
+			if (!this->set || this->set->minBuild < 22621) return false;
+			const int slot = this->set->minBuild >= 26100 ? 11 : 10;
+			UINT before = 0;
+			HRESULT hr = this->manager->GetCount(&before);
+			if (FAILED(hr)) {
+				if (attempt == 0 && isComDisconnected(hr) && this->reconnect()) continue;
+				return false;
+			}
+			using CreateFn = HRESULT(STDMETHODCALLTYPE*)(IVDManagerInternal*, IVDesktop**);
+			auto fn = reinterpret_cast<CreateFn>((*reinterpret_cast<void***>(this->manager))[slot]);
+			IVDesktop* d = nullptr;
+			hr = fn(this->manager, &d);
+			if (d) d->Release();
+			if (FAILED(hr) && attempt == 0 && isComDisconnected(hr) && this->reconnect()) continue;
+			UINT after = 0;
+			HRESULT hrAfter = this->manager->GetCount(&after);
+			if (FAILED(hrAfter) && attempt == 0 && isComDisconnected(hrAfter) && this->reconnect()) continue;
+			bool ok = SUCCEEDED(hr) && SUCCEEDED(hrAfter) && after == before + 1;
+			if (ok) this->workspaces();
+			return ok;
+		}
+		return false;
 	}
 
 private:
-	QByteArray currentKey() {
+	bool acquireInterfaces(QString* why) {
+		auto hr = CoCreateInstance(CLSID_VirtualDesktopManager, nullptr, CLSCTX_ALL, IID_PPV_ARGS(&this->pub));
+		if (FAILED(hr)) {
+			*why = QString("IVirtualDesktopManager unavailable (0x%1)").arg(static_cast<quint32>(hr), 8, 16, QChar('0'));
+			return false;
+		}
+		hr = CoCreateInstance(kClsidImmersiveShell, nullptr, CLSCTX_LOCAL_SERVER, IID_IServiceProvider,
+		                      reinterpret_cast<void**>(&this->shell));
+		if (FAILED(hr)) {
+			*why = QString("ImmersiveShell unavailable (0x%1; is Explorer running?)").arg(static_cast<quint32>(hr), 8, 16, QChar('0'));
+			release(this->pub);
+			return false;
+		}
+		for (const auto& candidate: kIidSets) {
+			if (this->build < candidate.minBuild) continue;
+			IVDManagerInternal* m = nullptr;
+			if (FAILED(this->shell->QueryService(kClsidVDManagerInternal, candidate.manager, reinterpret_cast<void**>(&m))) || !m)
+				continue;
+			// Verify the layout: GetCount and GetDesktops must agree and yield IVirtualDesktop objects.
+			UINT count = 0;
+			IObjectArray* arr = nullptr;
+			UINT arrCount = 0;
+			IVDesktop* first = nullptr;
+			bool ok = SUCCEEDED(m->GetCount(&count)) && SUCCEEDED(m->GetDesktops(&arr)) && arr &&
+			          SUCCEEDED(arr->GetCount(&arrCount)) && arrCount == count && count >= 1 &&
+			          SUCCEEDED(arr->GetAt(0, kIidVirtualDesktop, reinterpret_cast<void**>(&first))) && first;
+			release(first);
+			release(arr);
+			if (!ok) {
+				m->Release();
+				continue;
+			}
+			this->manager = m;
+			this->set = &candidate;
+			break;
+		}
+		if (!this->manager) {
+			*why = QString("virtual desktop interfaces unknown on build %1").arg(this->build);
+			this->releaseCom();
+			return false;
+		}
+		this->shell->QueryService(kIidViewCollection, kIidViewCollection, reinterpret_cast<void**>(&this->views));
+		this->shell->QueryService(kClsidVDPinnedApps, kIidVDPinnedApps, reinterpret_cast<void**>(&this->pinnedApps));
+
+		// Events: register a sink; fall back to polling when that is refused.
+		auto* relayPtr = this->relay;
+		auto* self = this;
+		auto trampoline = [relayPtr, self] {
+			QMetaObject::invokeMethod(relayPtr, [self] { self->scheduleChanged(); }, Qt::QueuedConnection);
+		};
+		if (SUCCEEDED(this->shell->QueryService(kClsidVDNotificationService, kIidNotificationService,
+		                                        reinterpret_cast<void**>(&this->notifyService))) &&
+		    this->notifyService) {
+			auto* ns = new NotifySink {kSinkVtbl};
+			ns->iid = this->set->notification;
+			ns->changed = trampoline;
+			if (SUCCEEDED(this->notifyService->Register(reinterpret_cast<IUnknown*>(ns), &this->cookie)) && this->cookie) {
+				this->sink = ns;
+			} else {
+				sinkRelease(ns);
+				this->cookie = 0;
+			}
+		}
+		this->statusText = QString("virtual desktops via %1 interfaces, %2").arg(this->set->label)
+		                       .arg(this->sink ? "change notifications" : "polling (notification sink refused)");
+		*why = this->statusText;
+		return true;
+	}
+
+	QByteArray currentKey(HRESULT* hrOut = nullptr) {
+		if (!this->manager) {
+			if (hrOut) *hrOut = RPC_E_DISCONNECTED;
+			return {};
+		}
 		IVDesktop* d = nullptr;
-		if (FAILED(this->manager->GetCurrentDesktop(&d)) || !d) return {};
+		HRESULT hr = this->manager->GetCurrentDesktop(&d);
+		if (hrOut) *hrOut = hr;
+		if (FAILED(hr) || !d) return {};
 		GUID id {};
 		d->GetId(&id);
 		d->Release();
 		return guidKey(id);
 	}
 
-	IVDesktop* desktopAt(int id) {
+	IVDesktop* desktopAt(int id, HRESULT* hrOut = nullptr) {
+		if (hrOut) *hrOut = S_OK;
+		if (id < 1) return nullptr;
+		if (!this->manager) {
+			if (hrOut) *hrOut = RPC_E_DISCONNECTED;
+			return nullptr;
+		}
 		IObjectArray* arr = nullptr;
-		if (id < 1 || FAILED(this->manager->GetDesktops(&arr)) || !arr) return nullptr;
+		HRESULT hr = this->manager->GetDesktops(&arr);
+		if (hrOut) *hrOut = hr;
+		if (FAILED(hr) || !arr) return nullptr;
 		IVDesktop* d = nullptr;
 		UINT n = 0;
 		arr->GetCount(&n);
@@ -441,8 +579,13 @@ private:
 	}
 
 	void pollOnce() {
+		if (!this->manager && !this->reconnect()) return;
 		UINT n = 0;
-		this->manager->GetCount(&n);
+		HRESULT hr = this->manager->GetCount(&n);
+		if (FAILED(hr) && isComDisconnected(hr)) {
+			this->reconnect();
+			return;
+		}
 		auto key = this->currentKey();
 		if (n != this->lastCount || key != this->lastKey) {
 			this->lastCount = n;
@@ -461,10 +604,9 @@ private:
 		}
 	}
 
-	void shutdown() {
+	void releaseCom() {
 		this->unregister();
-		delete this->relay;
-		this->relay = nullptr;
+		this->set = nullptr;
 		release(this->notifyService);
 		release(this->pinnedApps);
 		release(this->views);
@@ -473,7 +615,18 @@ private:
 		release(this->pub);
 	}
 
+	void shutdown() {
+		this->shuttingDown = true;
+		this->releaseCom();
+		delete this->relay;
+		this->relay = nullptr;
+		this->debounce = nullptr;
+		this->poll = nullptr;
+	}
+
 	bool comInit = false;
+	bool shuttingDown = false;
+	unsigned long build = 0;
 	const IidSet* set = nullptr;
 	IVirtualDesktopManager* pub = nullptr;
 	IServiceProvider* shell = nullptr;

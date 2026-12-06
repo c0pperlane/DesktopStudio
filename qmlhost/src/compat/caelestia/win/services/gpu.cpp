@@ -4,12 +4,19 @@
 // Percentage" summed over engines (what Task Manager shows). Temperature: sensorswin.hpp (D3DKMT).
 #include "gpu.hpp"
 
+#include <qcoreapplication.h>
+#include <qlist.h>
+#include <qnumeric.h>
 #include <qregularexpression.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
-
-#include <qnumeric.h>
+#include <condition_variable>
+#include <functional>
+#include <mutex>
+#include <optional>
+#include <thread>
 #include <vector>
 
 #include "config/rootnodes.hpp"
@@ -53,20 +60,123 @@ AdapterInfo firstAdapter() {
 	return {choice.name, choice.vendor};
 }
 
-// One PDH query for the whole process lifetime.
-struct GpuCounter {
-	PDH_HQUERY query = nullptr;
-	PDH_HCOUNTER counter = nullptr;
-	bool ok = false;
+struct GpuListener {
+	Gpu* key = nullptr;
+	std::function<void(double)> apply;
+};
 
-	GpuCounter() {
-		if (PdhOpenQueryW(nullptr, 0, &query) != ERROR_SUCCESS) return;
-		if (PdhAddEnglishCounterW(query, L"\\GPU Engine(*engtype_3D)\\Utilization Percentage", 0, &counter) != ERROR_SUCCESS) return;
-		PdhCollectQueryData(query);
-		ok = true;
+QList<GpuListener>& gpuListeners() {
+	static QList<GpuListener> list;
+	return list;
+}
+
+void registerGpuListener(Gpu* key, std::function<void(double)> apply) {
+	gpuListeners().append({key, std::move(apply)});
+}
+
+void unregisterGpuListener(Gpu* key) {
+	auto& list = gpuListeners();
+	for (int i = list.size() - 1; i >= 0; --i) {
+		if (list[i].key == key) list.removeAt(i);
+	}
+}
+
+void deliverGpuSample(double pct);
+
+// One PDH query for the whole process lifetime, sampled off the GUI thread so
+// PdhCollectQueryData + PdhGetFormattedCounterArrayW never stall animations.
+struct GpuCounter {
+	std::mutex mutex;
+	std::condition_variable cv;
+	bool started = false;
+	bool requested = false;
+	bool stopping = false;
+	std::atomic<bool> shutdown {false};
+	std::atomic<bool> deliveryPending {false};
+	std::mutex sampleMutex;
+	std::optional<double> latest;
+	std::thread worker;
+
+	~GpuCounter() { stop(); }
+
+	void ensureStarted() {
+		if (started) return;
+		started = true;
+		if (auto* app = QCoreApplication::instance()) {
+			QObject::connect(app, &QCoreApplication::aboutToQuit, app, [this] { stop(); });
+		}
+		worker = std::thread([this] { run(); });
 	}
 
-	std::optional<double> read() {
+	void stop() {
+		{
+			std::lock_guard lock(mutex);
+			if (!started || stopping) return;
+			stopping = true;
+		}
+		shutdown.store(true, std::memory_order_release);
+		cv.notify_all();
+		if (worker.joinable()) worker.join();
+	}
+
+	void requestSample() {
+		if (shutdown.load(std::memory_order_acquire)) return;
+		{
+			std::lock_guard lock(mutex);
+			if (stopping) return;
+			ensureStarted();
+			requested = true;
+		}
+		cv.notify_one();
+	}
+
+	std::optional<double> latestSample() {
+		std::lock_guard lock(sampleMutex);
+		return latest;
+	}
+
+private:
+	void run() {
+		PDH_HQUERY query = nullptr;
+		PDH_HCOUNTER counter = nullptr;
+		bool ok = false;
+		if (PdhOpenQueryW(nullptr, 0, &query) == ERROR_SUCCESS &&
+		    PdhAddEnglishCounterW(query, L"\\GPU Engine(*engtype_3D)\\Utilization Percentage", 0, &counter) == ERROR_SUCCESS) {
+			PdhCollectQueryData(query);
+			ok = true;
+		}
+
+		for (;;) {
+			{
+				std::unique_lock lock(mutex);
+				cv.wait(lock, [this] { return requested || stopping; });
+				if (stopping) break;
+				requested = false;
+			}
+			const auto sample = readSync(ok, query, counter);
+			{
+				std::lock_guard lock(sampleMutex);
+				latest = sample;
+			}
+			if (!shutdown.load(std::memory_order_acquire)) {
+				if (auto* app = QCoreApplication::instance(); app != nullptr && !deliveryPending.exchange(true)) {
+					QMetaObject::invokeMethod(
+					    app,
+					    [this] {
+						    deliveryPending.store(false, std::memory_order_release);
+						    if (shutdown.load(std::memory_order_acquire)) return;
+						    const auto v = latestSample();
+						    deliverGpuSample(v.value_or(0.0) / 100.0);
+					    },
+					    Qt::QueuedConnection);
+				}
+			}
+		}
+
+		if (query != nullptr) PdhCloseQuery(query);
+	}
+
+	static std::optional<double> readSync(bool ok, PDH_HQUERY query, PDH_HCOUNTER counter) {
 		if (!ok || PdhCollectQueryData(query) != ERROR_SUCCESS) return std::nullopt;
 		DWORD bytes = 0;
 		DWORD count = 0;
@@ -89,11 +199,26 @@ GpuCounter& gpuCounter() {
 	return c;
 }
 
+void deliverGpuSample(double perc) {
+	const auto listeners = gpuListeners();
+	for (const auto& l: listeners) {
+		if (l.apply) l.apply(perc);
+	}
+}
+
 } // namespace
 
 Gpu::Gpu(QObject* parent)
     : TickingService(parent) {
 	m_temperature = qQNaN();
+	registerGpuListener(this, [this](double perc) {
+		if (m_type == GpuType::None) return;
+		if (std::abs(perc - m_percentage) > 0.0001) {
+			m_percentage = perc;
+			emit percentageChanged();
+		}
+	});
+	QObject::connect(this, &QObject::destroyed, this, [this] { unregisterGpuListener(this); });
 	const auto* svc = caelestia::shell::config::ConfigSingleton::instance()->services();
 	m_userType = svc->gpuType();
 	QObject::connect(svc, &caelestia::shell::config::ServiceConfig::gpuTypeChanged, this, [this, svc] {
@@ -132,12 +257,14 @@ void Gpu::tick() {
 }
 
 void Gpu::readGenericUsage() {
-	const auto v = gpuCounter().read();
-	const qreal perc = v.value_or(0.0) / 100.0;
-	if (std::abs(perc - m_percentage) > 0.0001) {
-		m_percentage = perc;
-		emit percentageChanged();
+	if (const auto v = gpuCounter().latestSample(); v.has_value()) {
+		const qreal perc = *v / 100.0;
+		if (std::abs(perc - m_percentage) > 0.0001) {
+			m_percentage = perc;
+			emit percentageChanged();
+		}
 	}
+	gpuCounter().requestSample();
 }
 
 void Gpu::readGpuTemperature() {

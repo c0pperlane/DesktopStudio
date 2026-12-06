@@ -81,6 +81,155 @@ void writeErr(const wchar_t* text) {
 	WriteFile(h, s.data(), static_cast<DWORD>(s.size()), &written, nullptr);
 }
 
+std::wstring firstPositionalAfter(const wchar_t* cmd, size_t prefixLen) {
+	const wchar_t* p = cmd + prefixLen;
+	while (*p == L' ' || *p == L'\t') ++p;
+	std::wstring val;
+	if (*p == L'"') {
+		++p;
+		while (*p && *p != L'"') val += *p++;
+	} else {
+		while (*p && *p != L' ' && *p != L'\t') val += *p++;
+	}
+	return val;
+}
+
+std::wstring utf8ToWide(const std::string& s) {
+	if (s.empty()) return {};
+	int n = MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), nullptr, 0);
+	if (n <= 0) return {};
+	std::wstring out(static_cast<size_t>(n), L'\0');
+	MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), out.data(), n);
+	return out;
+}
+
+std::wstring readShellJsonId(const std::wstring& jsonPath) {
+	if (jsonPath.empty() || !fileExists(jsonPath)) return {};
+	HANDLE f = CreateFileW(jsonPath.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+	if (f == INVALID_HANDLE_VALUE) return {};
+	std::string raw(65536, '\0');
+	DWORD got = 0;
+	BOOL ok = ReadFile(f, raw.data(), static_cast<DWORD>(raw.size()), &got, nullptr);
+	CloseHandle(f);
+	if (!ok || got == 0) return {};
+	raw.resize(got);
+
+	int braceDepth = 0;
+	auto skipWs = [&](size_t& i) {
+		while (i < raw.size() && (raw[i] == ' ' || raw[i] == '\t' || raw[i] == '\r' || raw[i] == '\n')) ++i;
+	};
+	auto readJsonStr = [&](size_t& i, std::string& out) -> bool {
+		if (i >= raw.size() || raw[i] != '"') return false;
+		++i;
+		out.clear();
+		while (i < raw.size()) {
+			char c = raw[i++];
+			if (c == '"') return true;
+			if (c == '\\' && i < raw.size()) {
+				char esc = raw[i++];
+				if (esc == '"' || esc == '\\' || esc == '/') out += esc;
+				else if (esc == 'n') out += '\n';
+				else if (esc == 'r') out += '\r';
+				else if (esc == 't') out += '\t';
+				else out += esc;
+			} else {
+				out += c;
+			}
+		}
+		return false;
+	};
+	for (size_t i = 0; i < raw.size();) {
+		char c = raw[i];
+		if (c == '{') {
+			++braceDepth;
+			++i;
+		} else if (c == '}') {
+			if (braceDepth > 0) --braceDepth;
+			++i;
+		} else if (c == '"') {
+			std::string key;
+			if (!readJsonStr(i, key)) break;
+			if (braceDepth == 1 && key == "id") {
+				size_t j = i;
+				skipWs(j);
+				if (j < raw.size() && raw[j] == ':') {
+					++j;
+					skipWs(j);
+					std::string val;
+					if (readJsonStr(j, val)) return utf8ToWide(val);
+				}
+			}
+		} else {
+			++i;
+		}
+	}
+	return {};
+}
+
+std::wstring resolveShellId(bool runMode, bool appMode, const wchar_t* tail, const std::wstring& stopName) {
+	if (runMode) {
+		auto target = firstPositionalAfter(tail, 5);
+		while (target.size() > 3 && (target.back() == L'\\' || target.back() == L'/')) target.pop_back();
+		if (!target.empty()) {
+			if (auto id = readShellJsonId(target + L"\\shell.json"); !id.empty()) return id;
+			if (auto id = readShellJsonId(target + L"\\..\\shell.json"); !id.empty()) return id;
+		}
+	} else if (appMode) {
+		auto explicitShell = parseOptValue(tail, L"--shell");
+		while (explicitShell.size() > 3 && (explicitShell.back() == L'\\' || explicitShell.back() == L'/')) explicitShell.pop_back();
+		if (!explicitShell.empty()) {
+			if (auto id = readShellJsonId(explicitShell + L"\\shell.json"); !id.empty()) return id;
+			if (auto id = readShellJsonId(explicitShell + L"\\..\\shell.json"); !id.empty()) return id;
+		} else {
+			auto qml = firstPositionalAfter(tail, 5);
+			auto slash = qml.find_last_of(L"\\/");
+			std::wstring dir = slash == std::wstring::npos ? std::wstring() : qml.substr(0, slash);
+			for (int depth = 0; depth < 6 && !dir.empty(); ++depth) {
+				if (auto id = readShellJsonId(dir + L"\\shell.json"); !id.empty()) return id;
+				auto up = dir.find_last_of(L"\\/");
+				if (up == std::wstring::npos || up <= 2) break;
+				dir = dir.substr(0, up);
+			}
+		}
+	}
+
+	wchar_t envBuf[256];
+	DWORD envLen = GetEnvironmentVariableW(L"QMLHOST_SHELL_ID", envBuf, 256);
+	if (envLen > 0 && envLen < 256) return std::wstring(envBuf, envLen);
+
+	constexpr wchar_t kStopPrefix[] = L"DesktopStudio.QmlHost.Stop.";
+	constexpr size_t kStopPrefixLen = sizeof(kStopPrefix) / sizeof(wchar_t) - 1;
+	if (stopName.rfind(kStopPrefix, 0) == 0 && stopName.size() > kStopPrefixLen) {
+		return stopName.substr(kStopPrefixLen);
+	}
+	return L"global";
+}
+
+std::wstring sanitizeShellId(std::wstring id) {
+	if (id.empty()) return L"global";
+	for (auto& ch : id) {
+		const bool ok = (ch >= L'A' && ch <= L'Z') || (ch >= L'a' && ch <= L'z') || (ch >= L'0' && ch <= L'9') ||
+		                ch == L'.' || ch == L'_' || ch == L'-';
+		if (!ok) ch = L'_';
+	}
+	return id;
+}
+
+void writeGpuCooldown(const std::wstring& shellId, ULONGLONG durationMs) {
+	wchar_t tmp[MAX_PATH + 1];
+	DWORD n = GetTempPathW(MAX_PATH + 1, tmp);
+	if (n == 0 || n > MAX_PATH) return;
+	std::wstring path(tmp, n);
+	if (!path.empty() && path.back() != L'\\' && path.back() != L'/') path += L'\\';
+	path += L"qmlhost-gpu-cooldown-" + sanitizeShellId(shellId) + L".txt";
+	HANDLE f = CreateFileW(path.c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+	if (f == INVALID_HANDLE_VALUE) return;
+	std::string text = std::to_string(GetTickCount64() + durationMs);
+	DWORD written = 0;
+	WriteFile(f, text.data(), static_cast<DWORD>(text.size()), &written, nullptr);
+	CloseHandle(f);
+}
+
 } // namespace
 
 int lockGuardian(DWORD pid) {
@@ -107,6 +256,8 @@ int wmain() {
 		};
 		namespace wh = qmlhost::wmhelper;
 		if (starts(L"--wm-helper")) {
+			if (HWND con = GetConsoleWindow()) ShowWindow(con, SW_HIDE);
+			FreeConsole();
 			auto client = wh::clientArg(t);
 			if (client.empty()) {
 				// Development copy started by hand: the core next to this launcher.
@@ -177,6 +328,7 @@ int wmain() {
 		if (ppid > 0) parentHandle = OpenProcess(SYNCHRONIZE, FALSE, ppid);
 	}
 	std::wstring stopName = parseOptValue(tail, L"--stop-event");
+	std::wstring shellId = (runMode || appMode) ? resolveShellId(runMode, appMode, tail, stopName) : std::wstring(L"global");
 	auto shouldStop = [&]() -> bool {
 		if (parentHandle && WaitForSingleObject(parentHandle, 0) == WAIT_OBJECT_0) return true;
 		if (!stopName.empty()) {
@@ -237,8 +389,9 @@ int wmain() {
 
 		// If an external OEM GPU switcher ("Automatically release GPU resources") terminated QmlHostCore.exe
 		// while our supervisor is still active, respawn immediately on the iGPU instead of dropping the shell.
-		if (runMode && code != 0 && code != 2 && code != 3 && code != 4 && livedMs >= 1500 && oemRecoveries < 3 && !shouldStop()) {
+		if ((runMode || appMode) && code != 0 && code != 2 && code != 3 && code != 4 && livedMs >= 1500 && oemRecoveries < 3 && !shouldStop()) {
 			++oemRecoveries;
+			writeGpuCooldown(shellId, 5500);
 			SetEnvironmentVariableW(L"QMLHOST_FORCE_IGPU_ONCE", L"1");
 			Sleep(120);
 			if (!shouldStop()) continue;

@@ -2,14 +2,59 @@
 
 #include <qnamespace.h>
 #include <qobject.h>
+#include <qpointer.h>
 #include <qqmlengine.h>
 #include <qqmlinfo.h>
+#include <qtimer.h>
 #include <qtmetamacros.h>
 #include <qtypes.h>
 #include <qwindow.h>
 
+#ifdef Q_OS_WIN
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+
+#include "../../../../src/modules/desktop/desktopmodel.hpp"
+#endif
+
 #include "proxywindow.hpp"
 #include "windowinterface.hpp"
+
+#ifdef Q_OS_WIN
+namespace {
+void ensureFloatingTopmost(QQuickWindow* qw, bool moveDesktop) {
+	if (!qw) return;
+	if (!qw->flags().testFlag(Qt::WindowStaysOnTopHint)) {
+		qw->setFlag(Qt::WindowStaysOnTopHint, true);
+	}
+	if (!qw->isVisible()) return;
+	auto* hwnd = reinterpret_cast<HWND>(qw->winId());
+	if (!hwnd || !IsWindow(hwnd)) return;
+	const bool missingTopmost = (GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & WS_EX_TOPMOST) == 0;
+	if (moveDesktop) {
+		qmlhost::desktop::DesktopModel::instance()->moveWindowToCurrentDesktop(
+		    reinterpret_cast<quintptr>(hwnd)
+		);
+	}
+	if (moveDesktop || missingTopmost) {
+		SetWindowPos(
+		    hwnd,
+		    HWND_TOPMOST,
+		    0,
+		    0,
+		    0,
+		    0,
+		    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE
+		);
+	}
+}
+} // namespace
+#endif
 
 ProxyFloatingWindow::ProxyFloatingWindow(QObject* parent): ProxyWindowBase(parent) {
 	this->bTargetVisible.setBinding([this] {
@@ -38,6 +83,28 @@ void ProxyFloatingWindow::connectWindow() {
 	this->window->setTitle(this->bTitle);
 	this->window->setMinimumSize(this->bMinimumSize);
 	this->window->setMaximumSize(this->bMaximumSize);
+
+#ifdef Q_OS_WIN
+	auto* qw = this->window;
+	qw->setFlag(Qt::WindowStaysOnTopHint, true);
+
+	QObject::connect(qw, &QWindow::visibleChanged, this, [qw](bool visible) {
+		if (!visible) return;
+		ensureFloatingTopmost(qw, true);
+		QTimer::singleShot(0, qw, [p = QPointer<QQuickWindow>(qw)] {
+			ensureFloatingTopmost(p.data(), true);
+		});
+	});
+	QObject::connect(qw, &QWindow::screenChanged, this, [qw] {
+		ensureFloatingTopmost(qw, false);
+	});
+	QObject::connect(qw, &QWindow::windowStateChanged, this, [qw] {
+		ensureFloatingTopmost(qw, false);
+	});
+	QObject::connect(qw, &ProxiedWindow::exposed, this, [qw] {
+		ensureFloatingTopmost(qw, false);
+	});
+#endif
 }
 
 void ProxyFloatingWindow::completeWindow() {
@@ -45,10 +112,18 @@ void ProxyFloatingWindow::completeWindow() {
 
 	auto* parent = this->bParentProxyWindow.value();
 	this->window->setTransientParent(parent ? parent->backingWindow() : nullptr);
+#ifdef Q_OS_WIN
+	this->window->setFlag(Qt::WindowStaysOnTopHint, true);
+#endif
 }
 
 void ProxyFloatingWindow::postCompleteWindow() {
 	this->ProxyWindowBase::setVisible(this->bTargetVisible);
+#ifdef Q_OS_WIN
+	if (this->window && this->window->isVisible()) {
+		ensureFloatingTopmost(this->window, true);
+	}
+#endif
 }
 
 void ProxyFloatingWindow::onParentDestroyed() {

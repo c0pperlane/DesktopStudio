@@ -5,18 +5,14 @@
 #include <cstring>
 
 #include <qcoreapplication.h>
+#include <qdatetime.h>
 #include <qdir.h>
 #include <qfile.h>
 #include <qfileinfo.h>
-#include <qguiapplication.h>
 #include <qjsondocument.h>
 #include <qjsonobject.h>
 #include <qpointer.h>
 #include <qstandardpaths.h>
-#include <qwindow.h>
-
-#include <dwmapi.h>
-#include <shellscalingapi.h>
 
 #include "common.hpp"
 #include "workspaces.hpp"
@@ -176,71 +172,92 @@ bool isDesktopSwitchAnimationEnabled(const SwitchAnimParams& params, const QStri
 	if (env == "0" || env == "false" || env == "off") return false;
 	if (env == "1" || env == "true" || env == "on") return true;
 
-	if (!shellDir.isEmpty()) {
-		const auto manifest = readJsonObject(QDir::fromNativeSeparators(shellDir) + "/shell.json");
-		if (manifest.contains("desktopSwitchAnimation") && manifest.value("desktopSwitchAnimation").isBool()) {
-			return manifest.value("desktopSwitchAnimation").toBool(true);
+	auto evalUncached = [&](const QString& sidecar) -> bool {
+		if (!shellDir.isEmpty()) {
+			const auto manifest = readJsonObject(QDir::fromNativeSeparators(shellDir) + "/shell.json");
+			if (manifest.contains("desktopSwitchAnimation") && manifest.value("desktopSwitchAnimation").isBool()) {
+				return manifest.value("desktopSwitchAnimation").toBool(true);
+			}
+		}
+		if (QFileInfo::exists(sidecar)) {
+			const auto obj = readJsonObject(sidecar);
+			if (obj.contains("desktopSwitchAnimation") && obj.value("desktopSwitchAnimation").isBool()) {
+				return obj.value("desktopSwitchAnimation").toBool(true);
+			}
+		}
+		return params.dotfilesEnabled;
+	};
+
+	if (!sidecarOverride.isEmpty()) return evalUncached(sidecarOverride);
+
+	struct AnimConfigCache {
+		QElapsedTimer ttl;
+		QString shellDir;
+		QString sidecarPath;
+		bool dotfilesEnabled = true;
+		bool shellExists = false;
+		QDateTime shellMtime;
+		qint64 shellSize = -1;
+		bool hasShellVal = false;
+		bool shellVal = true;
+		bool sidecarExists = false;
+		QDateTime sidecarMtime;
+		qint64 sidecarSize = -1;
+		bool hasSidecarVal = false;
+		bool sidecarVal = true;
+		bool result = true;
+	};
+	static AnimConfigCache cache;
+	const QString sidecar = defaultSidecarPath();
+	if (cache.ttl.isValid() && cache.ttl.elapsed() < 500 &&
+	    cache.shellDir == shellDir && cache.sidecarPath == sidecar &&
+	    cache.dotfilesEnabled == params.dotfilesEnabled) {
+		return cache.result;
+	}
+
+	const bool dirty = !cache.ttl.isValid() || cache.shellDir != shellDir || cache.sidecarPath != sidecar;
+	const QString manifestPath = shellDir.isEmpty() ? QString() : (QDir::fromNativeSeparators(shellDir) + "/shell.json");
+	if (!manifestPath.isEmpty()) {
+		QFileInfo fi(manifestPath);
+		const bool ex = fi.exists();
+		const QDateTime mt = ex ? fi.lastModified() : QDateTime();
+		const qint64 sz = ex ? fi.size() : -1;
+		if (dirty || ex != cache.shellExists || mt != cache.shellMtime || sz != cache.shellSize) {
+			cache.shellExists = ex;
+			cache.shellMtime = mt;
+			cache.shellSize = sz;
+			const auto manifest = ex ? readJsonObject(manifestPath) : QJsonObject();
+			cache.hasShellVal = manifest.contains("desktopSwitchAnimation") && manifest.value("desktopSwitchAnimation").isBool();
+			cache.shellVal = cache.hasShellVal ? manifest.value("desktopSwitchAnimation").toBool(true) : true;
+		}
+	} else {
+		cache.shellExists = false;
+		cache.shellMtime = {};
+		cache.shellSize = -1;
+		cache.hasShellVal = false;
+	}
+
+	{
+		QFileInfo fi(sidecar);
+		const bool ex = fi.exists();
+		const QDateTime mt = ex ? fi.lastModified() : QDateTime();
+		const qint64 sz = ex ? fi.size() : -1;
+		if (dirty || ex != cache.sidecarExists || mt != cache.sidecarMtime || sz != cache.sidecarSize) {
+			cache.sidecarExists = ex;
+			cache.sidecarMtime = mt;
+			cache.sidecarSize = sz;
+			const auto obj = ex ? readJsonObject(sidecar) : QJsonObject();
+			cache.hasSidecarVal = obj.contains("desktopSwitchAnimation") && obj.value("desktopSwitchAnimation").isBool();
+			cache.sidecarVal = cache.hasSidecarVal ? obj.value("desktopSwitchAnimation").toBool(true) : true;
 		}
 	}
 
-	const QString sidecar = sidecarOverride.isEmpty() ? defaultSidecarPath() : sidecarOverride;
-	if (QFileInfo::exists(sidecar)) {
-		const auto obj = readJsonObject(sidecar);
-		if (obj.contains("desktopSwitchAnimation") && obj.value("desktopSwitchAnimation").isBool()) {
-			return obj.value("desktopSwitchAnimation").toBool(true);
-		}
-	}
-
-	return params.dotfilesEnabled;
-}
-
-bool DesktopSwitchAnimator::DibBuf::ensure(const QSize& want) {
-	if (want.width() <= 0 || want.height() <= 0) return false;
-	if (this->dc && this->bmp && this->bits && this->size == want) return true;
-	this->destroy();
-
-	HDC screen = GetDC(nullptr);
-	this->dc = CreateCompatibleDC(screen);
-	ReleaseDC(nullptr, screen);
-	if (!this->dc) return false;
-
-	BITMAPINFO bmi {};
-	bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
-	bmi.bmiHeader.biWidth = want.width();
-	bmi.bmiHeader.biHeight = -want.height(); // top-down
-	bmi.bmiHeader.biPlanes = 1;
-	bmi.bmiHeader.biBitCount = 32;
-	bmi.bmiHeader.biCompression = BI_RGB;
-
-	void* rawBits = nullptr;
-	this->bmp = CreateDIBSection(this->dc, &bmi, DIB_RGB_COLORS, &rawBits, nullptr, 0);
-	if (!this->bmp || !rawBits) {
-		DeleteDC(this->dc);
-		this->dc = nullptr;
-		this->bmp = nullptr;
-		return false;
-	}
-	this->oldObj = SelectObject(this->dc, this->bmp);
-	this->bits = static_cast<quint32*>(rawBits);
-	this->size = want;
-	return true;
-}
-
-void DesktopSwitchAnimator::DibBuf::destroy() {
-	if (this->dc) {
-		if (this->oldObj) SelectObject(this->dc, this->oldObj);
-		this->oldObj = nullptr;
-	}
-	if (this->bmp) {
-		DeleteObject(this->bmp);
-		this->bmp = nullptr;
-	}
-	if (this->dc) {
-		DeleteDC(this->dc);
-		this->dc = nullptr;
-	}
-	this->bits = nullptr;
-	this->size = {};
+	cache.shellDir = shellDir;
+	cache.sidecarPath = sidecar;
+	cache.dotfilesEnabled = params.dotfilesEnabled;
+	cache.result = cache.hasShellVal ? cache.shellVal : (cache.hasSidecarVal ? cache.sidecarVal : params.dotfilesEnabled);
+	cache.ttl.restart();
+	return cache.result;
 }
 
 DesktopSwitchAnimator& DesktopSwitchAnimator::instance() {
@@ -252,10 +269,8 @@ DesktopSwitchAnimator& DesktopSwitchAnimator::instance() {
 }
 
 DesktopSwitchAnimator::DesktopSwitchAnimator(QObject* parent): QObject(parent) {
-	this->mAnimTimer.setTimerType(Qt::PreciseTimer);
-	QObject::connect(&this->mAnimTimer, &QTimer::timeout, this, &DesktopSwitchAnimator::tick);
-	this->mCaptureTimer.setSingleShot(true);
-	QObject::connect(&this->mCaptureTimer, &QTimer::timeout, this, &DesktopSwitchAnimator::captureDestination);
+	this->mInFlightTimer.setSingleShot(true);
+	QObject::connect(&this->mInFlightTimer, &QTimer::timeout, this, &DesktopSwitchAnimator::finish);
 	if (QCoreApplication::instance()) {
 		onShutdown(this, [this] { this->shutdown(); });
 	}
@@ -273,240 +288,33 @@ bool DesktopSwitchAnimator::shouldAnimate() const {
 	return isDesktopSwitchAnimationEnabled(this->mParams, this->mShellDir);
 }
 
-void DesktopSwitchAnimator::compositeFrame(MonitorSurface& ms, const SwitchFramePlan& plan, bool hasDestination) {
-	const QSize sz = ms.backDib.size;
-	if (sz.isEmpty() || !ms.backDib.bits) return;
-	constexpr quint32 kGapBg = 0xFF0E0E12u;
-	fillRect32(ms.backDib.bits, sz, QRect(QPoint(0, 0), sz), kGapBg);
-
-	if (hasDestination && plan.toAlpha >= 255 && plan.fromAlpha < 255 && plan.toPos == QPoint(0, 0) && plan.fromPos == QPoint(0, 0)) {
-		// Pure fade: destination full underneath, outgoing fading on top.
-		blitDib(ms.backDib.dc, sz, plan.toPos, ms.toDib.dc, ms.toDib.size, 255);
-		blitDib(ms.backDib.dc, sz, plan.fromPos, ms.fromDib.dc, ms.fromDib.size, plan.fromAlpha);
-		return;
-	}
-	if (hasDestination) {
-		blitDib(ms.backDib.dc, sz, plan.toPos, ms.toDib.dc, ms.toDib.size, plan.toAlpha);
-	}
-	blitDib(ms.backDib.dc, sz, plan.fromPos, ms.fromDib.dc, ms.fromDib.size, plan.fromAlpha);
-	if (!plan.gapRect.isEmpty()) {
-		fillRect32(ms.backDib.bits, sz, plan.gapRect, kGapBg);
-	}
-}
-
-void DesktopSwitchAnimator::presentSurface(MonitorSurface& ms, int fallbackAlpha) {
-	if (!ms.hwnd || !IsWindow(ms.hwnd) || !ms.backDib.dc) return;
-	if (ms.layeredFallback) {
-		SetLayeredWindowAttributes(ms.hwnd, 0, static_cast<BYTE>(std::clamp(fallbackAlpha, 0, 255)), LWA_ALPHA);
-	}
-	HDC wndDc = GetDC(ms.hwnd);
-	if (!wndDc) return;
-	BitBlt(wndDc, 0, 0, ms.backDib.size.width(), ms.backDib.size.height(), ms.backDib.dc, 0, 0, SRCCOPY);
-	ReleaseDC(ms.hwnd, wndDc);
-}
-
-void DesktopSwitchAnimator::raiseOwnPanelsAboveOverlays() {
-	auto* gui = qobject_cast<QGuiApplication*>(QCoreApplication::instance());
-	if (!gui) return;
-	for (QWindow* qw: gui->topLevelWindows()) {
-		if (!qw || !qw->isVisible()) continue;
-		HWND ph = reinterpret_cast<HWND>(qw->winId());
-		if (ph && IsWindow(ph) && (GetWindowLongPtrW(ph, GWL_EXSTYLE) & WS_EX_TOPMOST)) {
-			SetWindowPos(ph, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
-		}
-	}
-}
-
 bool DesktopSwitchAnimator::switchWithAnimation(int fromId, int toId, WorkspaceBackend* backend, const std::function<void()>& afterSwitch) {
-	if (!backend || fromId == toId || !this->shouldAnimate() || !ensureSlideClass()) {
-		if (!backend) return false;
-		bool ok = backend->switchTo(toId);
-		if (ok && afterSwitch) afterSwitch();
-		return ok;
-	}
-
-	struct MonDesc {
-		QRect work;
-		double scale = 1.0;
-		int refreshHz = 60;
-	};
-	QVector<MonDesc> mons;
-	EnumDisplayMonitors(
-	    nullptr, nullptr,
-	    [](HMONITOR hmon, HDC, LPRECT, LPARAM raw) -> BOOL {
-		    MONITORINFOEXW mi {};
-		    mi.cbSize = sizeof(mi);
-		    if (!GetMonitorInfoW(hmon, &mi)) return TRUE;
-		    MonDesc d;
-		    d.work = QRect(mi.rcWork.left, mi.rcWork.top, mi.rcWork.right - mi.rcWork.left, mi.rcWork.bottom - mi.rcWork.top);
-		    if (d.work.width() < 64 || d.work.height() < 64) return TRUE;
-		    UINT dx = 96, dy = 96;
-		    if (SUCCEEDED(GetDpiForMonitor(hmon, MDT_EFFECTIVE_DPI, &dx, &dy)) && dx > 0) d.scale = dx / 96.0;
-		    DEVMODEW dm {};
-		    dm.dmSize = sizeof(dm);
-		    if (EnumDisplaySettingsW(mi.szDevice, ENUM_CURRENT_SETTINGS, &dm) && dm.dmDisplayFrequency > 1)
-			    d.refreshHz = static_cast<int>(dm.dmDisplayFrequency);
-		    reinterpret_cast<QVector<MonDesc>*>(raw)->append(d);
-		    return TRUE;
-	    },
-	    reinterpret_cast<LPARAM>(&mons)
-	);
-
-	if (mons.isEmpty()) {
-		bool ok = backend->switchTo(toId);
-		if (ok && afterSwitch) afterSwitch();
-		return ok;
-	}
-
-	while (this->mSurfaces.size() < mons.size()) {
-		this->mSurfaces.append(new MonitorSurface());
-	}
-	for (qsizetype i = mons.size(); i < this->mSurfaces.size(); ++i) {
-		if (this->mSurfaces[i]->hwnd && IsWindow(this->mSurfaces[i]->hwnd)) ShowWindow(this->mSurfaces[i]->hwnd, SW_HIDE);
-	}
-
-	HDC screenDc = GetDC(nullptr);
-	int maxHz = 60;
-	bool readyAny = false;
-	for (qsizetype i = 0; i < mons.size(); ++i) {
-		MonitorSurface& ms = *this->mSurfaces[i];
-		const MonDesc& md = mons[i];
-		maxHz = std::max(maxHz, md.refreshHz);
-		ms.rect = md.work;
-		ms.scale = md.scale;
-		ms.refreshHz = md.refreshHz;
-
-		const QSize sz = md.work.size();
-		const bool hadInFlightFrame = this->mRunning && ms.backDib.size == sz && ms.backDib.bits != nullptr;
-		if (!ms.fromDib.ensure(sz) || !ms.toDib.ensure(sz) || !ms.backDib.ensure(sz)) continue;
-
-		if (!ms.hwnd || !IsWindow(ms.hwnd)) {
-			ms.hwnd = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT, kSlideWndClass, L"", WS_POPUP,
-			                          md.work.x(), md.work.y(), sz.width(), sz.height(), nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
-			if (!ms.hwnd) continue;
-			ms.affinityExcluded = SetWindowDisplayAffinity(ms.hwnd, WDA_EXCLUDEFROMCAPTURE) != FALSE;
-			if (!ms.affinityExcluded) {
-				auto ex = GetWindowLongPtrW(ms.hwnd, GWL_EXSTYLE);
-				SetWindowLongPtrW(ms.hwnd, GWL_EXSTYLE, ex | WS_EX_LAYERED);
-				SetLayeredWindowAttributes(ms.hwnd, 0, 255, LWA_ALPHA);
-				ms.layeredFallback = true;
-			}
-		}
-		backend->pinWindow(ms.hwnd);
-
-		if (hadInFlightFrame) {
-			// Seamless mid-flight chaining if user switches workspaces rapidly.
-			std::memcpy(ms.fromDib.bits, ms.backDib.bits, static_cast<size_t>(sz.width()) * sz.height() * sizeof(quint32));
-		} else if (screenDc) {
-			BitBlt(ms.fromDib.dc, 0, 0, sz.width(), sz.height(), screenDc, md.work.x(), md.work.y(), SRCCOPY);
-		}
-		std::memcpy(ms.backDib.bits, ms.fromDib.bits, static_cast<size_t>(sz.width()) * sz.height() * sizeof(quint32));
-
-		SetWindowPos(ms.hwnd, HWND_TOPMOST, md.work.x(), md.work.y(), sz.width(), sz.height(),
-		             SWP_SHOWWINDOW | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
-		presentSurface(ms, 255);
-		readyAny = true;
-	}
-	if (screenDc) ReleaseDC(nullptr, screenDc);
-
-	if (!readyAny) {
-		bool ok = backend->switchTo(toId);
-		if (ok && afterSwitch) afterSwitch();
-		return ok;
-	}
-
-	this->raiseOwnPanelsAboveOverlays();
-	GdiFlush();
-	DwmFlush();
-
-	this->mDir = (toId > fromId) ? 1 : -1;
-	this->mDurationMs = std::clamp(this->mParams.durationMs, 100, 800);
-	this->mInFlight = true;
-	this->mRunning = true;
-	this->mToCaptured = false;
-	this->mClock.restart();
-
-	const bool ok = backend->switchTo(toId);
+	if (!backend) return false;
+	const bool animate = (fromId != toId) && this->shouldAnimate();
+	const bool ok = backend->switchTo(toId, animate);
 	if (!ok) {
 		this->finish();
 		return false;
 	}
+	if (animate) {
+		constexpr int kNativeSwitchAnimMs = 280;
+		this->mInFlight = true;
+		this->mClock.restart();
+		this->mInFlightTimer.start(kNativeSwitchAnimMs);
+	} else {
+		this->finish();
+	}
 	if (afterSwitch) afterSwitch();
-
-	const int frameInterval = std::clamp(static_cast<int>(std::lround(1000.0 / maxHz)), 4, 16);
-	this->mCaptureTimer.start(14);
-	this->mAnimTimer.start(frameInterval);
 	return true;
 }
 
-void DesktopSwitchAnimator::captureDestination() {
-	if (!this->mRunning) return;
-	HDC screenDc = GetDC(nullptr);
-	if (screenDc) {
-		for (MonitorSurface* ms: this->mSurfaces) {
-			if (!ms || !ms->hwnd || !IsWindowVisible(ms->hwnd)) continue;
-			if (ms->affinityExcluded && ms->toDib.dc) {
-				BitBlt(ms->toDib.dc, 0, 0, ms->rect.width(), ms->rect.height(), screenDc, ms->rect.x(), ms->rect.y(), SRCCOPY);
-			}
-		}
-		ReleaseDC(nullptr, screenDc);
-	}
-	this->mToCaptured = true;
-	this->tick();
-}
-
-void DesktopSwitchAnimator::tick() {
-	if (!this->mRunning) {
-		this->mAnimTimer.stop();
-		return;
-	}
-	const qint64 elapsed = this->mClock.elapsed();
-	if (elapsed >= this->mDurationMs) {
-		this->finish();
-		return;
-	}
-	const double progress = std::clamp(static_cast<double>(elapsed) / this->mDurationMs, 0.0, 1.0);
-	for (MonitorSurface* ms: this->mSurfaces) {
-		if (!ms || !ms->hwnd || !IsWindowVisible(ms->hwnd)) continue;
-		const auto plan = computeSwitchFrame(ms->rect.size(), this->mDir, progress, this->mParams, ms->scale);
-		if (ms->layeredFallback) {
-			SwitchAnimParams fadeFallback = this->mParams;
-			fadeFallback.style = QStringLiteral("slidefade");
-			const auto fp = computeSwitchFrame(ms->rect.size(), this->mDir, progress, fadeFallback, ms->scale);
-			compositeFrame(*ms, fp, false);
-			presentSurface(*ms, fp.fromAlpha);
-		} else {
-			compositeFrame(*ms, plan, this->mToCaptured);
-			presentSurface(*ms, 255);
-		}
-	}
-}
-
 void DesktopSwitchAnimator::finish() {
-	this->mAnimTimer.stop();
-	this->mCaptureTimer.stop();
-	this->mRunning = false;
+	this->mInFlightTimer.stop();
 	this->mInFlight = false;
-	this->mToCaptured = false;
-	for (MonitorSurface* ms: this->mSurfaces) {
-		if (ms && ms->hwnd && IsWindow(ms->hwnd)) {
-			ShowWindow(ms->hwnd, SW_HIDE);
-		}
-	}
 }
 
 void DesktopSwitchAnimator::shutdown() {
 	this->finish();
-	for (MonitorSurface* ms: this->mSurfaces) {
-		if (!ms) continue;
-		if (ms->hwnd && IsWindow(ms->hwnd)) DestroyWindow(ms->hwnd);
-		ms->hwnd = nullptr;
-		ms->fromDib.destroy();
-		ms->toDib.destroy();
-		ms->backDib.destroy();
-		delete ms;
-	}
-	this->mSurfaces.clear();
 }
 
 bool selfTestTransitionSurface(QString* detailOut) {

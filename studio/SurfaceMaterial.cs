@@ -117,9 +117,11 @@ namespace DesktopStudio
                     try{
                         NativeRect bounds;
                         if(Handle==IntPtr.Zero && GetWindowRect(owner,out bounds)){
-                            const int noRedirection=0x200000,noActivate=0x8000000,toolWindow=0x80,transparent=0x20;
+                            const int noRedirection=0x200000,noActivate=0x8000000,toolWindow=0x80,transparent=0x20,topmost=0x8;
                             const uint popup=0x80000000,disabled=0x08000000;
-                            Handle=CreateWindowEx(noRedirection|noActivate|toolWindow|transparent,"STATIC",null,popup|disabled,
+                            int ex=noRedirection|noActivate|toolWindow|transparent;
+                            if((GetWindowLong(owner,-20)&topmost)!=0)ex|=topmost;
+                            Handle=CreateWindowEx(ex,"STATIC",null,popup|disabled,
                                 bounds.Left,bounds.Top,bounds.Right-bounds.Left,bounds.Bottom-bounds.Top,IntPtr.Zero,IntPtr.Zero,IntPtr.Zero,IntPtr.Zero);
                         }
                         if(Handle!=IntPtr.Zero && StudioBackdropUpdate(ref visual,Handle,region) && SetWindowRgn(Handle,region,false)!=0){
@@ -147,9 +149,16 @@ namespace DesktopStudio
                 }
                 NativeRect bounds,previous;
                 if(!GetWindowRect(owner,out bounds))return;
-                if(IsWindowVisible(Handle) && GetWindow(owner,2)==Handle && GetWindowRect(Handle,out previous)
+                const int topmost=0x8;
+                bool ownerTopmost=(GetWindowLong(owner,-20)&topmost)!=0;
+                bool handleTopmost=(GetWindowLong(Handle,-20)&topmost)!=0;
+                if(IsWindowVisible(Handle) && ownerTopmost==handleTopmost && GetWindow(owner,2)==Handle && GetWindowRect(Handle,out previous)
                     && previous.Left==bounds.Left && previous.Top==bounds.Top && previous.Right==bounds.Right && previous.Bottom==bounds.Bottom)return;
                 const int noActivate=0x10,show=0x40,noOwnerZOrder=0x200;
+                if(ownerTopmost && !handleTopmost)
+                    SetWindowPos(Handle,new IntPtr(-1),bounds.Left,bounds.Top,bounds.Right-bounds.Left,bounds.Bottom-bounds.Top,noActivate|show|noOwnerZOrder);
+                else if(!ownerTopmost && handleTopmost)
+                    SetWindowPos(Handle,new IntPtr(-2),bounds.Left,bounds.Top,bounds.Right-bounds.Left,bounds.Bottom-bounds.Top,noActivate|show|noOwnerZOrder);
                 SetWindowPos(Handle,owner,bounds.Left,bounds.Top,bounds.Right-bounds.Left,bounds.Bottom-bounds.Top,noActivate|show|noOwnerZOrder);
             }finally{following=false;}
         }
@@ -189,6 +198,7 @@ namespace DesktopStudio
         [DllImport("user32.dll",CharSet=CharSet.Unicode)]static extern IntPtr CreateWindowEx(int ex,string type,string name,uint style,int x,int y,int width,int height,IntPtr parent,IntPtr menu,IntPtr instance,IntPtr param);
         [DllImport("user32.dll")]static extern bool DestroyWindow(IntPtr hwnd);
         [DllImport("user32.dll")]static extern bool GetWindowRect(IntPtr hwnd,out NativeRect bounds);
+        [DllImport("user32.dll")]static extern int GetWindowLong(IntPtr hwnd,int index);
         [DllImport("user32.dll")]static extern bool SetWindowPos(IntPtr hwnd,IntPtr after,int x,int y,int width,int height,uint flags);
         [DllImport("user32.dll")]static extern IntPtr GetWindow(IntPtr hwnd,int command);
         [DllImport("user32.dll")]static extern bool IsWindowVisible(IntPtr hwnd);

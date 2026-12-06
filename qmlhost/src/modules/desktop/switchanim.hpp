@@ -4,10 +4,8 @@
 // When DesktopModel::switchWorkspace(id) switches between virtual desktops:
 //  - checks Desktop Studio's live sidecar (%LOCALAPPDATA%\DesktopStudio\desktop-switch-animation.json),
 //    optional shell.json "desktopSwitchAnimation", and Hyprland's parsed `workspaces` animation config;
-//  - captures the outgoing workspace across every monitor's work area (`rcWork`), shields the switch
-//    with a click-through, non-activating popup (`WDA_EXCLUDEFROMCAPTURE`) below QML bars, executes
-//    the virtual-desktop switch + synchronous tile placement, captures the incoming workspace behind
-//    the shield, and slides / crossfades at native monitor refresh rate using the Hyprland bezier curve.
+//  - delegates the transition natively to Windows via IVirtualDesktopManagerInternal::SwitchDesktopWithAnimation
+//    (or SwitchDesktop when disabled) and tracks the ~280ms non-blocking in-flight window for WM layout.
 
 #include <array>
 #include <functional>
@@ -19,7 +17,6 @@
 #include <qsize.h>
 #include <qstring.h>
 #include <qtimer.h>
-#include <qvector.h>
 
 #include <windows.h>
 
@@ -66,9 +63,9 @@ public:
 	[[nodiscard]] bool shouldAnimate() const;
 	[[nodiscard]] bool isInFlight() const { return this->mInFlight; }
 
-	// Performs `backend->switchTo(toId)` wrapped in a smooth directional transition from `fromId`.
-	// `afterSwitch` runs synchronously right after `backend->switchTo(toId)` succeeds so DesktopModel
-	// and the tiling manager lay out incoming windows before the destination frame is captured.
+	// Performs `backend->switchTo(toId, animate)` using native Windows desktop animation when enabled.
+	// `afterSwitch` runs synchronously right after `backend->switchTo` succeeds so DesktopModel
+	// updates optimistically and the tiling manager lays out incoming windows immediately.
 	bool switchWithAnimation(int fromId, int toId, WorkspaceBackend* backend, const std::function<void()>& afterSwitch);
 
 	void shutdown();
@@ -77,48 +74,13 @@ private:
 	explicit DesktopSwitchAnimator(QObject* parent = nullptr);
 	~DesktopSwitchAnimator() override;
 
-	void captureDestination();
-	void tick();
 	void finish();
-
-	struct DibBuf {
-		HDC dc = nullptr;
-		HBITMAP bmp = nullptr;
-		HGDIOBJ oldObj = nullptr;
-		quint32* bits = nullptr;
-		QSize size;
-
-		bool ensure(const QSize& want);
-		void destroy();
-	};
-
-	struct MonitorSurface {
-		HWND hwnd = nullptr;
-		QRect rect;
-		double scale = 1.0;
-		int refreshHz = 60;
-		bool affinityExcluded = false;
-		bool layeredFallback = false;
-		DibBuf fromDib;
-		DibBuf toDib;
-		DibBuf backDib;
-	};
-
-	static void compositeFrame(MonitorSurface& ms, const SwitchFramePlan& plan, bool hasDestination);
-	static void presentSurface(MonitorSurface& ms, int fallbackAlpha = 255);
-	void raiseOwnPanelsAboveOverlays();
 
 	SwitchAnimParams mParams;
 	QString mShellDir;
-	QVector<MonitorSurface*> mSurfaces;
-	QTimer mAnimTimer;
-	QTimer mCaptureTimer;
+	QTimer mInFlightTimer;
 	QElapsedTimer mClock;
-	int mDir = 1;
-	int mDurationMs = 240;
-	bool mRunning = false;
 	bool mInFlight = false;
-	bool mToCaptured = false;
 };
 
 } // namespace qmlhost::desktop

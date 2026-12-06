@@ -127,6 +127,74 @@ void perfSelfTest(const CheckFn& check, const QString& base) {
 	QString gd;
 	bool gok = perf::gpuAdapterCheck(&gd);
 	check("gpu mode: igpu, dgpu, and unplug fallback adapter selection", gok, gd);
+
+	// 6. DXGI adapter classification: immune to UserGpuPreferences identical-LUID poisoning and stale highIdx bug.
+	{
+		const QList<perf::AdapterDesc> dgpuFirst {
+		    {0, 0x200u, 0, QStringLiteral("NVIDIA GeForce RTX 4060"), 8ULL * 1024 * 1024 * 1024},
+		    {1, 0x100u, 0, QStringLiteral("Intel(R) UHD Graphics"), 128ULL * 1024 * 1024},
+		};
+		// Poisoned High-Perf preference: both MINIMUM_POWER and HIGH_PERFORMANCE return dGPU (0x200).
+		const auto poisonedHigh = perf::classifyAdapters(dgpuFirst, true, 0x200u, 0, true, 0x200u, 0);
+		const bool pHighOk = poisonedHigh.haveDistinctDiscrete && poisonedHigh.minIdx == 1 && poisonedHigh.minLuidLow == 0x100u &&
+		                     poisonedHigh.highIdx == 0 && poisonedHigh.highLuidLow == 0x200u;
+
+		// Poisoned Power-Saving preference: both return iGPU (0x100) with iGPU at index 0.
+		const QList<perf::AdapterDesc> igpuFirst {
+		    {0, 0x100u, 0, QStringLiteral("Intel(R) UHD Graphics"), 128ULL * 1024 * 1024},
+		    {1, 0x200u, 0, QStringLiteral("NVIDIA GeForce RTX 4060"), 8ULL * 1024 * 1024 * 1024},
+		};
+		const auto poisonedLow = perf::classifyAdapters(igpuFirst, true, 0x100u, 0, true, 0x100u, 0);
+		const bool pLowOk = poisonedLow.haveDistinctDiscrete && poisonedLow.minIdx == 0 && poisonedLow.minLuidLow == 0x100u &&
+		                    poisonedLow.highIdx == 1 && poisonedLow.highLuidLow == 0x200u;
+
+		// Normal unpoisoned DXGI preferences.
+		const auto normal = perf::classifyAdapters(igpuFirst, true, 0x100u, 0, true, 0x200u, 0);
+		const bool normOk = normal.haveDistinctDiscrete && normal.minIdx == 0 && normal.highIdx == 1;
+
+		// Single adapter: no distinct discrete.
+		const auto single = perf::classifyAdapters({igpuFirst[0]}, true, 0x100u, 0, true, 0x100u, 0);
+		const bool singleOk = !single.haveDistinctDiscrete && single.minIdx == 0 && single.highIdx == 0;
+
+		check("gpu classify: VRAM fallback immune to identical-LUID poisoning and highIdx bug",
+		      pHighOk && pLowOk && normOk && singleOk,
+		      QString("pHigh=%1/%2 pLow=%3/%4 norm=%5/%6 single=%7")
+		          .arg(poisonedHigh.minIdx)
+		          .arg(poisonedHigh.highIdx)
+		          .arg(poisonedLow.minIdx)
+		          .arg(poisonedLow.highIdx)
+		          .arg(normal.minIdx)
+		          .arg(normal.highIdx)
+		          .arg(single.haveDistinctDiscrete));
+	}
+
+	// 7. FPS cap policy: 60 FPS dGPU default on AC, 30 on Battery Saver, qmlFpsCap & QMLHOST_MAX_FPS overrides.
+	{
+		const int dgpuAutoAc = perf::computeWantedFps(-1, -1, 144, false, true);
+		const int dgpuAutoSaver = perf::computeWantedFps(-1, -1, 144, true, true);
+		const int igpuAutoAc = perf::computeWantedFps(-1, -1, 144, false, false);
+		const int igpuAuto48 = perf::computeWantedFps(-1, -1, 48, false, false);
+		const int cap0 = perf::computeWantedFps(-1, 0, 144, false, true);
+		const int cap30 = perf::computeWantedFps(-1, 30, 144, false, true);
+		const int cap60 = perf::computeWantedFps(-1, 60, 144, false, true);
+		const int cap120 = perf::computeWantedFps(-1, 120, 144, false, true);
+		const int envWins = perf::computeWantedFps(45, 120, 144, false, true);
+		const bool fpsOk = dgpuAutoAc == 60 && dgpuAutoSaver == 30 && igpuAutoAc == 60 && igpuAuto48 == 48 &&
+		                   cap0 == 0 && cap30 == 30 && cap60 == 60 && cap120 == 120 && envWins == 45;
+		check("frame cap: 60 FPS dGPU default and qmlFpsCap overrides", fpsOk,
+		      QString("dgpuAc=%1 dgpuSaver=%2 cap0=%3 cap30=%4 cap120=%5 env=%6")
+		          .arg(dgpuAutoAc)
+		          .arg(dgpuAutoSaver)
+		          .arg(cap0)
+		          .arg(cap30)
+		          .arg(cap120)
+		          .arg(envWins));
+	}
+
+	// 8. noteUserInput(): marks interactive input safely with and without FramePacer installed.
+	QString inputDetail;
+	bool inputOk = perf::noteUserInputCheck(&inputDetail);
+	check("frame cap: noteUserInput marks interactive input", inputOk, inputDetail);
 }
 
 } // namespace qmlhost

@@ -42,7 +42,7 @@ public:
 	// Workspace id of a top-level window: > 0 a workspace, 0 unknown (GUID_NULL),
 	// -1 (kWorkspacePinned) on every workspace, -2 (kWorkspaceQueryFailed) transient query failure.
 	virtual int windowWorkspace(HWND hwnd) = 0;
-	virtual bool switchTo(int id) = 0;
+	virtual bool switchTo(int id, bool animate = false) = 0;
 	virtual bool moveWindow(HWND hwnd, int id) = 0;
 	// Pins `hwnd` across all virtual desktops via IVirtualDesktopPinnedApps when supported.
 	virtual bool pinWindow(HWND /*hwnd*/) { return false; }
@@ -50,6 +50,8 @@ public:
 	virtual bool moveWindowToCurrentDesktop(HWND /*hwnd*/) { return false; }
 	// Appends a workspace (Hyprland creates workspaces on demand). False when unsupported.
 	virtual bool createWorkspace() { return false; }
+	// Releases and re-acquires backend IPC/COM interfaces (e.g. after Explorer restarts).
+	virtual bool reconnect() { return false; }
 
 	// Called (on the GUI thread) whenever the backend notices a change.
 	std::function<void()> onChanged;

@@ -199,8 +199,11 @@ namespace DesktopStudio
             Section("Graphics & GPU");
             Select(GpuSettings.ControlName,GpuSettings.Labels,GpuSettings.ModeIndex(layout),
                 i=>Change(()=>GpuSettings.Set(layout,GpuSettings.Modes[i]),"Switched compute GPU to "+GpuSettings.Labels[i]+"."));
+            Select(GpuSettings.FpsControlName,GpuSettings.FpsLabels,GpuSettings.QmlFpsCapIndex(layout),
+                i=>Change(()=>GpuSettings.SetQmlFpsCap(layout,GpuSettings.FpsValues[i]),"Set QML frame rate to "+GpuSettings.FpsLabels[i]+"."));
             Explain(GpuSettings.StatusSummary(layout,performance));
             Explain(GpuSettings.Explanation);
+            Explain(GpuSettings.FpsExplanation);
         }
         internal void DesktopSwitchAnimationInspector(bool includeSection=true)
         {

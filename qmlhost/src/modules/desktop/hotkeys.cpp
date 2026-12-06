@@ -7,9 +7,14 @@
 #include <windows.h>
 
 #include "common.hpp"
+#include "host/perf.hpp"
 #include "shortcutdefaults.hpp"
 #include "startguard.hpp"
 #include "winkeys.hpp"
+
+namespace qmlhost::perf {
+void noteUserInput();
+} // namespace qmlhost::perf
 
 namespace qmlhost {
 bool sessionLockEngaged(); // modules/support/sessionlock.hpp (thread-safe)
@@ -363,10 +368,14 @@ void HotkeyManager::onHookKey(unsigned kind, int id) {
 	case InputHook::KindLock:
 		if (this->lockHandler) this->lockHandler();
 		break;
-	case InputHook::KindHoldDown: fire(Kind::Hold, true, false); break;
+	case InputHook::KindHoldDown:
+		qmlhost::perf::noteUserInput();
+		fire(Kind::Hold, true, false);
+		break;
 	case InputHook::KindHoldUp: fire(Kind::Hold, false, true); break;
 	case InputHook::KindChordDown:
 		if (this->entries.contains(id)) {
+			qmlhost::perf::noteUserInput();
 			this->markFired();
 			emit this->pressed(id);
 		}

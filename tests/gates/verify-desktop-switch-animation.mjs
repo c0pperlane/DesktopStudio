@@ -44,12 +44,15 @@ assert(
   "QmlShellsPage.cs missing DesktopSwitchAnimationInspector in QML Dotfiles mode"
 );
 
-// 2. Verify QmlHost DesktopSwitchAnimator & Hyprland workspaces animation parser
+// 2. Verify QmlHost DesktopSwitchAnimator, native Windows SwitchDesktopWithAnimation & Hyprland workspaces animation parser
 const switchAnimHpp = path.join(root, "qmlhost", "src", "modules", "desktop", "switchanim.hpp");
 const switchAnimCpp = path.join(root, "qmlhost", "src", "modules", "desktop", "switchanim.cpp");
-assert(fs.existsSync(switchAnimHpp) && fs.existsSync(switchAnimCpp), "Missing QmlHost switchanim.{hpp,cpp}");
+const workspacesCpp = path.join(root, "qmlhost", "src", "modules", "desktop", "workspaces.cpp");
+assert(fs.existsSync(switchAnimHpp) && fs.existsSync(switchAnimCpp) && fs.existsSync(workspacesCpp), "Missing QmlHost desktop switch sources");
 const desktopModelCpp = fs.readFileSync(path.join(root, "qmlhost", "src", "modules", "desktop", "desktopmodel.cpp"), "utf8");
+const wsCpp = fs.readFileSync(workspacesCpp, "utf8");
 assert(desktopModelCpp.includes("DesktopSwitchAnimator"), "desktopmodel.cpp switchWorkspace not wired to DesktopSwitchAnimator");
+assert(wsCpp.includes("SwitchDesktopWithAnimation"), "workspaces.cpp missing native Windows SwitchDesktopWithAnimation");
 
 // 3. Execute Studio.exe --self-test (includes TestDesktopSwitchAnimationSettings)
 execFileSync(studioExe, ["--self-test"], {

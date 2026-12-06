@@ -16,6 +16,7 @@
 
 #include <memory>
 
+#include <qelapsedtimer.h>
 #include <qhash.h>
 #include <qlist.h>
 #include <qobject.h>
@@ -72,6 +73,7 @@ public:
 	[[nodiscard]] QString backendKind() const;
 	[[nodiscard]] QString backendStatus() const { return this->mStatus; }
 	[[nodiscard]] bool isFake() const { return this->mFake; }
+	[[nodiscard]] bool isSwitchRecent(qint64 windowMs = 350) const;
 
 	// Actions (refused under --render without fake data). Return false when not done.
 	bool switchWorkspace(int id);
@@ -104,6 +106,7 @@ signals:
 	void activeWindowChanged();
 	void monitorsChanged();
 	void focusedMonitorChanged();
+	void explorerRestarted();
 	void rawEvent(const QString& name, const QString& data);
 
 private:
@@ -111,6 +114,8 @@ private:
 	void initFake();
 	void initLive();
 	void scheduleWindows(int ms = 30);
+	void onTaskbarCreated();
+	void handleExplorerRestarted();
 	void onWinEvent(unsigned long event, quintptr hwnd);
 	bool readWindow(quintptr hwnd, WindowInfo& out);
 	void updateActive(quintptr hwnd);
@@ -130,12 +135,17 @@ private:
 	QList<MonitorInfo> mMonitors;
 	int mFocusedMonitor = 0;
 	QTimer windowsTimer;
+	QTimer wsFallbackTimer;
+	QTimer explorerReconnectTimer;
+	QElapsedTimer mLastSwitchTimer;
+	void* mEventHwnd = nullptr;
 	QList<void*> hooks;
 	QHash<quint32, QString> exeCache;
 
 public:
-	// WinEvent hook entry (GUI thread).
+	// WinEvent hook / broadcast window entries (GUI thread).
 	void handleWinEvent(unsigned long event, quintptr hwnd) { this->onWinEvent(event, hwnd); }
+	void handleTaskbarCreated() { this->onTaskbarCreated(); }
 };
 
 } // namespace qmlhost::desktop

@@ -43,6 +43,7 @@ namespace DesktopStudio
                 if(render==null)CrashLog.Attach(app);
                 var window = LoadWindow();
                 if(render==null)EditorChrome.Attach(window);
+                window.Topmost = true;
                 var editor=new Editor(window,profile,render!=null,tray==null ? (Action<int>)null : tray.SetInspectorDemand);
                 if(render!=null) {
                     editor.LoadExportInventory();

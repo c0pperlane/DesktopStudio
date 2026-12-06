@@ -11,7 +11,10 @@
 #include <algorithm>
 #include <atomic>
 #include <cmath>
+#include <condition_variable>
+#include <mutex>
 #include <string>
+#include <thread>
 
 #include <windows.h>
 // windows.h first
@@ -39,6 +42,62 @@ DWORD findMediaPid() {
 	return pid;
 }
 
+struct MediaPidScanner {
+	std::atomic<DWORD> pid {0};
+	std::mutex mutex;
+	std::condition_variable cv;
+	bool started = false;
+	bool requested = false;
+	bool stopping = false;
+	std::thread worker;
+
+	~MediaPidScanner() { stop(); }
+
+	void trigger() {
+		{
+			std::lock_guard lock(mutex);
+			if (stopping) return;
+			if (!started) {
+				started = true;
+				if (auto* app = QCoreApplication::instance()) {
+					QObject::connect(app, &QCoreApplication::aboutToQuit, app, [this] { stop(); });
+				}
+				worker = std::thread([this] { run(); });
+			}
+			requested = true;
+		}
+		cv.notify_one();
+	}
+
+	void stop() {
+		{
+			std::lock_guard lock(mutex);
+			if (!started || stopping) return;
+			stopping = true;
+		}
+		cv.notify_all();
+		if (worker.joinable()) worker.join();
+	}
+
+private:
+	void run() {
+		for (;;) {
+			{
+				std::unique_lock lock(mutex);
+				cv.wait(lock, [this] { return requested || stopping; });
+				if (stopping) break;
+				requested = false;
+			}
+			pid.store(findMediaPid(), std::memory_order_release);
+		}
+	}
+};
+
+MediaPidScanner& mediaPidScanner() {
+	static MediaPidScanner s;
+	return s;
+}
+
 struct Mapping {
 	QMutex mutex;
 	HANDLE handle = nullptr;
@@ -57,15 +116,29 @@ struct Mapping {
 
 	bool open() {
 		// Media.exe exits when nothing needs it; a new one publishes under a new name.
-		if (view && process && WaitForSingleObject(process, 0) != WAIT_TIMEOUT) close();
+		if (view && process && WaitForSingleObject(process, 0) != WAIT_TIMEOUT) {
+			close();
+			mediaPidScanner().pid.store(0, std::memory_order_release);
+		}
 		if (view) return true;
-		if (!retry.hasExpired()) return false;
-		retry.setRemainingTime(2000);
-		auto pid = findMediaPid();
-		if (pid == 0) return false;
+		DWORD pid = mediaPidScanner().pid.load(std::memory_order_acquire);
+		if (pid == 0) {
+			if (retry.hasExpired()) {
+				retry.setRemainingTime(2000);
+				mediaPidScanner().trigger();
+			}
+			return false;
+		}
 		auto name = L"Local\\DesktopStudio.Audio." + std::to_wstring(pid);
 		handle = OpenFileMappingW(FILE_MAP_READ, FALSE, name.c_str());
-		if (!handle) return false;
+		if (!handle) {
+			mediaPidScanner().pid.store(0, std::memory_order_release);
+			if (retry.hasExpired()) {
+				retry.setRemainingTime(2000);
+				mediaPidScanner().trigger();
+			}
+			return false;
+		}
 		view = static_cast<const volatile BYTE*>(MapViewOfFile(handle, FILE_MAP_READ, 0, 0, 256));
 		if (!view) {
 			close();
