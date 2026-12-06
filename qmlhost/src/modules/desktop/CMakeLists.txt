@@ -18,6 +18,7 @@
 qt_add_library(qmlhost-desktop STATIC
 	common.hpp common.cpp
 	workspaces.hpp workspaces.cpp
+	switchanim.hpp switchanim.cpp
 	desktopmodel.hpp desktopmodel.cpp
 	trayfeed.hpp trayfeed.cpp
 	traymenu.hpp traymenu.cpp traymenu_uia.hpp traymenu_uia.cpp selftest_traymenu.cpp
@@ -37,7 +38,7 @@ target_include_directories(qmlhost-desktop PUBLIC ${QMLHOST_SOURCE_DIR}/src PRIV
 target_compile_definitions(qmlhost-desktop PRIVATE UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN)
 target_link_libraries(qmlhost-desktop
 	PUBLIC Qt::Core Qt::Gui Qt::Qml
-	PRIVATE ole32 oleaut32 oleacc user32 shell32 dwmapi advapi32 runtimeobject windowsapp)
+	PRIVATE ole32 oleaut32 oleacc user32 gdi32 msimg32 shell32 dwmapi advapi32 runtimeobject windowsapp)
 # winsqlite3.dll is loaded at runtime from System32 (no import library).
 target_link_libraries(quickshell PRIVATE qmlhost-desktop)
 

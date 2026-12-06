@@ -184,7 +184,7 @@ namespace DesktopStudio
         static string Q(string text){return "\""+text.Replace("\"","")+"\"";}
         void LoadInitial()
         {
-            try{if(File.Exists(path)){diskText=ReadProfileText(path);layout=Format.Parse(diskText);GpuSettings.SyncSidecar(path,layout,test);status="Layout loaded.";return;}
+            try{if(File.Exists(path)){diskText=ReadProfileText(path);layout=Format.Parse(diskText);GpuSettings.SyncSidecar(path,layout,test);DesktopSwitchSettings.SyncSidecar(path,layout);status="Layout loaded.";return;}
                 firstRun=true;
                 if(!test){Save();}status="Floating Islands is ready to edit.";
             }catch(Exception ex){
@@ -197,7 +197,7 @@ namespace DesktopStudio
         }
         bool Save()
         {
-            try{string text=Format.JsonText(layout);Format.Write(path,text);diskText=text;Format.Write(backup,text);GpuSettings.SyncSidecar(path,layout,test);return true;}
+            try{string text=Format.JsonText(layout);Format.Write(path,text);diskText=text;Format.Write(backup,text);GpuSettings.SyncSidecar(path,layout,test);DesktopSwitchSettings.SyncSidecar(path,layout);return true;}
             catch(Exception e){NoteError("Could not save. "+e.GetBaseException().Message);return false;}
         }
         void Watch()
@@ -227,6 +227,7 @@ namespace DesktopStudio
             var next=Format.Parse(raw); Push(); layout=next;diskText=raw;
             try{Format.Write(backup,Format.JsonText(next));}catch(IOException){}
             GpuSettings.SyncSidecar(path,layout,test);
+            DesktopSwitchSettings.SyncSidecar(path,layout);
             Refresh();Note("Reloaded the layout from disk.");
         }
         void Push(){Remember(Format.JsonText(layout),"Reloaded the layout from disk.");coalesceKey=null;}

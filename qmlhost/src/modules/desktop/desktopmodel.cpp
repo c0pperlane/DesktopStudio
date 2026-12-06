@@ -16,6 +16,7 @@
 #include "common.hpp"
 #include "core/dshooks.hpp"
 #include "launchfollow.hpp"
+#include "switchanim.hpp"
 #include "host/screens.hpp"
 
 namespace qmlhost::desktop {
@@ -573,8 +574,17 @@ bool DesktopModel::switchWorkspace(int id) {
 		return true;
 	}
 	LaunchFollow::cancel();
-	auto ok = this->backend->switchTo(id);
-	if (ok) this->refreshWorkspaces();
+	const int fromId = this->liveCurrentWorkspace();
+	bool ok = false;
+	if (fromId > 0 && fromId != id && DesktopSwitchAnimator::instance().shouldAnimate()) {
+		ok = DesktopSwitchAnimator::instance().switchWithAnimation(fromId, id, this->backend.get(), [this] {
+			this->refreshWorkspaces();
+			this->refreshWindows();
+		});
+	} else {
+		ok = this->backend->switchTo(id);
+		if (ok) this->refreshWorkspaces();
+	}
 	QTimer::singleShot(60, this, [this] { this->refreshWorkspaces(); });
 	return ok;
 }

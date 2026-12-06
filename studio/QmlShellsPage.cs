@@ -544,6 +544,7 @@ namespace DesktopStudio
 
             Page("overview",delegate{
                 GpuModeInspector();
+                DesktopSwitchAnimationInspector(true);
                 Section("Import & custom QML");
                 Button("Import zip…",QmlImportZip);
                 Button("Import folder…",QmlImportFolder);

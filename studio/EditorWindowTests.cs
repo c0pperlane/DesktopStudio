@@ -208,6 +208,7 @@ namespace DesktopStudio
 
                 TestStylingPreviews();
                 TestGpuModeSettings();
+                TestDesktopSwitchAnimationSettings();
 
                 // 150% Windows text: the side panels widen and still leave the preview its room at 1190.
                 var scaled=PlanColumns(1158,778,true,false,false,16/9.0,1.5);
@@ -262,6 +263,48 @@ namespace DesktopStudio
             Get<TextBox>("SettingsSearch").Text="dgpu";
             var perfLink=Tree(Side).OfType<Button>().FirstOrDefault(b=>AutomationProperties.GetName(b)=="Show matches in Performance");
             Expect(perfLink!=null,"Searching 'dgpu' in Layout must offer Performance matches");
+            Get<TextBox>("SettingsSearch").Text="";
+            Refresh();
+        }
+
+        void TestDesktopSwitchAnimationSettings()
+        {
+            Expect(DesktopSwitchSettings.Enabled(layout),"default desktop switch animation must be enabled");
+            bool badRefused=false;
+            var invalid=Format.Parse(Format.JsonText(layout));
+            invalid["desktopSwitchAnimation"]="invalid-string";
+            try{Format.Parse(Format.JsonText(invalid));}catch(FormatException){badRefused=true;}
+            Expect(badRefused,"non-boolean desktopSwitchAnimation must be rejected");
+
+            // Windows Widgets -> Appearance -> Theme exposes Enable Desktop Switch Animation and syncs sidecar
+            ShowAppearancePage("desktop");
+            var themeCheck=Tree(Side).OfType<CheckBox>().SingleOrDefault(c=>Equals(c.Content,DesktopSwitchSettings.ControlName) && IsShownInTree(c));
+            Expect(themeCheck!=null && themeCheck.IsChecked==true,"Appearance Theme must expose Enable Desktop Switch Animation checked by default");
+            themeCheck.IsChecked=false;
+            themeCheck.RaiseEvent(new RoutedEventArgs(CheckBox.ClickEvent));
+            Expect(!DesktopSwitchSettings.Enabled(layout) && !DesktopSwitchSettings.ReadSidecarEnabled(path),
+                "Unchecking Enable Desktop Switch Animation must persist false to layout.json and desktop-switch-animation.json");
+
+            // QML Dotfiles -> General reflects the same setting and can re-enable it live
+            mode="qml";qmlPage="overview";Refresh();
+            var qmlCheck=Tree(Side).OfType<CheckBox>().SingleOrDefault(c=>Equals(c.Content,DesktopSwitchSettings.ControlName) && IsShownInTree(c));
+            Expect(qmlCheck!=null && qmlCheck.IsChecked==false,"QML Dotfiles must reflect unchecked Enable Desktop Switch Animation");
+            qmlCheck.IsChecked=true;
+            qmlCheck.RaiseEvent(new RoutedEventArgs(CheckBox.ClickEvent));
+            Expect(DesktopSwitchSettings.Enabled(layout) && DesktopSwitchSettings.ReadSidecarEnabled(path),
+                "Re-enabling Enable Desktop Switch Animation in QML Dotfiles must sync layout.json and sidecar");
+
+            // Undo & Redo round-trip desktopSwitchAnimation
+            Undo();
+            Expect(!DesktopSwitchSettings.Enabled(layout) && !DesktopSwitchSettings.ReadSidecarEnabled(path),"Undo must restore disabled desktop switch animation");
+            Undo();
+            Expect(DesktopSwitchSettings.Enabled(layout) && DesktopSwitchSettings.ReadSidecarEnabled(path),"Second undo must restore enabled desktop switch animation");
+
+            // Settings search finds Enable Desktop Switch Animation from Layout view
+            mode="layout";layoutPage="general";selected="";Refresh();
+            Get<TextBox>("SettingsSearch").Text="desktop switch";
+            var appLink=Tree(Side).OfType<Button>().FirstOrDefault(b=>AutomationProperties.GetName(b)=="Show matches in Appearance");
+            Expect(appLink!=null,"Searching 'desktop switch' in Layout must offer Appearance matches");
             Get<TextBox>("SettingsSearch").Text="";
             Refresh();
         }

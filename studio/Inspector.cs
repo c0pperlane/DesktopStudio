@@ -202,6 +202,14 @@ namespace DesktopStudio
             Explain(GpuSettings.StatusSummary(layout,performance));
             Explain(GpuSettings.Explanation);
         }
+        internal void DesktopSwitchAnimationInspector(bool includeSection=true)
+        {
+            if(includeSection)Section("Desktop & workspace transitions");
+            Check(DesktopSwitchSettings.ControlName,DesktopSwitchSettings.Enabled(layout),
+                v=>Change(()=>DesktopSwitchSettings.Set(layout,v),
+                    v?"Desktop switch animation enabled across Windows desktops and QML dotfiles.":"Desktop switch animation turned off."));
+            Explain(DesktopSwitchSettings.Explanation);
+        }
         void Inspector()
         {
             Side.Children.Clear();

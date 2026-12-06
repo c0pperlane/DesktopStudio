@@ -61,6 +61,7 @@ namespace DesktopStudio
             Check("Animations",Format.B(layout,"animations",true),v=>Change(()=>{if(v)layout.Remove("animations");else layout["animations"]=false;},
                 v?"Bars, widgets and panels animate.":"Animations are off everywhere."));
             Explain("Hover and lyric transitions, panels opening, and bars resizing to fit their content. Windows' animation setting is always respected.");
+            DesktopSwitchAnimationInspector(false);
             HighlightStrengthField();
             Section("Blur source");
             string[] blurModes={"auto","live","desktop"};

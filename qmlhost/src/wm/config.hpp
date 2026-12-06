@@ -3,6 +3,8 @@
 // values, window rules, and keybinds, read from the dotfiles' Hyprland config (classic hyprland.conf
 // or the Lua config both caelestia-dots and end_4 use), then overridden by <HOME>/.config/qmlhost/tiling.json.
 
+#include <array>
+
 #include <qcolor.h>
 #include <qhash.h>
 #include <qjsonobject.h>
@@ -61,6 +63,11 @@ struct TilingConfig {
 	ColourSpec inactiveBorder; // default scheme:outline_variant
 	bool animations = true;
 	int animationMs = 200;
+	bool workspaceAnimations = true;
+	int workspaceAnimMs = 240;
+	QString workspaceAnimStyle = QStringLiteral("slide");
+	std::array<double, 4> workspaceBezier {0.05, 0.9, 0.1, 1.0};
+	int workspaceGap = 20;
 	QString corners; // "" = from rounding; "round" | "small" | "none" | "default"
 	QList<WindowRule> rules;
 	QHash<int, QString> workspaceLayout;

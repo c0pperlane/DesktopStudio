@@ -37,6 +37,7 @@
 #include "modules/desktop/desktopmodel.hpp"
 #include "modules/desktop/hotkeys.hpp"
 #include "modules/desktop/shortcutdefaults.hpp"
+#include "modules/desktop/switchanim.hpp"
 #include "modules/desktop/winkeys.hpp"
 #include "mousehook.hpp"
 #include "policy.hpp"
@@ -620,6 +621,13 @@ void Manager::loadConfig() {
 	this->engine.params = c.layout;
 	for (auto it = c.workspaceLayout.begin(); it != c.workspaceLayout.end(); ++it) this->engine.workspaceLayout.insert(it.key(), it.value());
 	this->engine.setLayout(c.layout.layout);
+	desktop::SwitchAnimParams wsAnim;
+	wsAnim.dotfilesEnabled = c.workspaceAnimations;
+	wsAnim.durationMs = c.workspaceAnimMs;
+	wsAnim.style = c.workspaceAnimStyle;
+	wsAnim.bezier = c.workspaceBezier;
+	wsAnim.gapLogicalPx = c.workspaceGap;
+	desktop::DesktopSwitchAnimator::instance().setParams(wsAnim, this->ctx.shellDir);
 	qCInfo(logWm).noquote() << QString("tiling config: layout %1, gaps %2/%3, border %4, rounding %5, active %6, inactive %7, %8 rule(s); from %9")
 	                               .arg(c.layout.layout)
 	                               .arg(c.layout.gapsIn.left)
@@ -778,7 +786,9 @@ void Manager::startWm() {
 		this->consider(h, false);
 	});
 	this->conns << QObject::connect(model, &DesktopModel::currentWorkspaceChanged, this, [this] {
-		this->markAllDirty();
+		this->dirtyAll = true;
+		if (desktop::DesktopSwitchAnimator::instance().isInFlight()) this->performLayout();
+		else this->scheduleLayout();
 		this->refreshBordersForFocus();
 		if (policy::followMouseEnabled(this->cfg.followMouse)) this->hoverTimer.start(90);
 	});
@@ -1438,7 +1448,7 @@ void Manager::performLayout() {
 			if (p.floating && p.fullscreen < 0) {
 				if (!this->applyFloat.remove(h)) continue;
 			}
-			this->place(*it, p.rect, true);
+			this->place(*it, p.rect, !desktop::DesktopSwitchAnimator::instance().isInFlight());
 		}
 	}
 	// applyFloat entries of windows on other workspaces stay until they are visible.
@@ -2548,6 +2558,7 @@ void stopManager() {
 
 void startForShell(const ShellContext& ctx) {
 	if (desktop::renderMode() || desktop::fakeData()) return;
+	desktop::DesktopSwitchAnimator::instance().setParams(desktop::DesktopSwitchAnimator::instance().params(), ctx.shellDir);
 	if (qEnvironmentVariable("QMLHOST_NO_TILING") == "1") {
 		qCInfo(logWm) << "tiling: off (QMLHOST_NO_TILING=1)";
 		return;

@@ -1251,6 +1251,47 @@ private:
 			if (!a.isEmpty() && a[0].kind == Value::Tab) this->result.workspaceRules.append(toVariant(a[0]).toMap());
 			return {};
 		}
+		if (path == "hl.curve") {
+			if (a.size() >= 2 && a[0].kind == Value::Str && a[1].kind == Value::Tab && a[1].t) {
+				auto pts = a[1].t->map.value("points");
+				if (pts.kind == Value::Tab && pts.t && pts.t->list.size() >= 2) {
+					const auto& p0 = pts.t->list[0];
+					const auto& p1 = pts.t->list[1];
+					if (p0.kind == Value::Tab && p0.t && p0.t->list.size() >= 2 && p1.kind == Value::Tab && p1.t && p1.t->list.size() >= 2 &&
+					    p0.t->list[0].kind == Value::Num && p0.t->list[1].kind == Value::Num && p1.t->list[0].kind == Value::Num &&
+					    p1.t->list[1].kind == Value::Num) {
+						this->curves.insert(a[0].s.trimmed().toLower(),
+						                    QString("%1,%2,%3,%4").arg(p0.t->list[0].n).arg(p0.t->list[1].n).arg(p1.t->list[0].n).arg(p1.t->list[1].n));
+					}
+				}
+			}
+			return {};
+		}
+		if (path == "hl.animation") {
+			if (!a.isEmpty() && a[0].kind == Value::Tab && a[0].t) {
+				auto opts = toVariant(a[0]).toMap();
+				auto leaf = opts.value("leaf").toString().trimmed().toLower();
+				QVariantMap animMap = this->result.config.value("animations").toMap();
+				if (leaf == "windows" || leaf == "windowsin" || leaf == "global") {
+					if (opts.contains("enabled")) animMap.insert("_window_enabled", opts.value("enabled"));
+					if (opts.contains("speed")) animMap.insert("_window_speed", opts.value("speed"));
+				} else if (leaf == "workspaces" || leaf == "workspacesin") {
+					if (opts.contains("enabled")) animMap.insert("_ws_enabled", opts.value("enabled"));
+					if (opts.contains("speed")) animMap.insert("_ws_speed", opts.value("speed"));
+					if (opts.contains("style")) animMap.insert("_ws_style", opts.value("style"));
+					if (opts.contains("bezier")) {
+						auto bn = opts.value("bezier").toString().trimmed().toLower();
+						static const QHash<QString, QString> builtinCurves {
+						    {"standard", "0.2,0,0,1"}, {"menu_decel", "0.05,0.7,0.1,1"}, {"emphasizeddecel", "0.05,0.7,0.1,1"},
+						    {"emphasized_decel", "0.05,0.7,0.1,1"}, {"default", "0.05,0.9,0.1,1"}, {"linear", "0,0,1,1"}};
+						auto cstr = this->curves.value(bn, builtinCurves.value(bn));
+						if (!cstr.isEmpty()) animMap.insert("_ws_bezier", cstr);
+					}
+				}
+				this->result.config.insert("animations", animMap);
+			}
+			return {};
+		}
 		// Hyprland Lua dispatcher constructors (`hl.dsp.*`)
 		if (path.startsWith("hl.dsp.")) {
 			const auto fn = path.mid(7);
@@ -1361,6 +1402,7 @@ private:
 	const FileSet& files;
 	QHash<QString, Value> modules;
 	QHash<QString, Value> globals;
+	QHash<QString, QString> curves;
 	QList<Frame*> frames;
 	QList<QPair<QString, QString>>* dispatchSink = nullptr;
 	int depth = 0;
@@ -1399,6 +1441,7 @@ LuaResult evalHyprLua(const FileSet& files, const QString& entry) {
 ConfResult parseHyprConf(const FileSet& files, const QString& entry) {
 	ConfResult out;
 	QHash<QString, QString> vars;
+	QHash<QString, QString> curves;
 	vars.insert("HOME", desktop::homeDir());
 	QSet<QString> seen;
 	QString currentSubmap;
@@ -1563,6 +1606,14 @@ ConfResult parseHyprConf(const FileSet& files, const QString& entry) {
 				}
 				continue;
 			}
+			if ((full == "bezier" || full == "animations.bezier")) {
+				const auto parts = splitTopLevelCommas(value);
+				if (parts.size() >= 5) {
+					curves.insert(parts[0].trimmed().toLower(),
+					              QString("%1,%2,%3,%4").arg(parts[1].trimmed(), parts[2].trimmed(), parts[3].trimmed(), parts[4].trimmed()));
+				}
+				continue;
+			}
 			if ((full == "animation" || full == "animations.animation")) {
 				const auto parts = splitTopLevelCommas(value);
 				if (parts.size() >= 3) {
@@ -1570,6 +1621,16 @@ ConfResult parseHyprConf(const FileSet& files, const QString& entry) {
 					if (animName == "windows" || animName == "windowsin" || animName == "global") {
 						out.values.insert("animations._window_enabled", parts[1]);
 						out.values.insert("animations._window_speed", parts[2]);
+					} else if (animName == "workspaces" || animName == "workspacesin") {
+						out.values.insert("animations._ws_enabled", parts[1]);
+						out.values.insert("animations._ws_speed", parts[2]);
+						if (parts.size() >= 4) {
+							const auto bn = parts[3].trimmed().toLower();
+							if (curves.contains(bn)) out.values.insert("animations._ws_bezier", curves.value(bn));
+						}
+						if (parts.size() >= 5 && !parts[4].trimmed().isEmpty()) {
+							out.values.insert("animations._ws_style", parts[4].trimmed());
+						}
 					}
 				}
 				continue;
@@ -1643,6 +1704,7 @@ void applyValues(const QMap<QString, QString>& v, TilingConfig& cfg, const QStri
 	}
 	if (has("general.gaps_in")) parseInsets(val("general.gaps_in"), &cfg.layout.gapsIn);
 	if (has("general.gaps_out")) parseInsets(val("general.gaps_out"), &cfg.layout.gapsOut);
+	if (num("general.gaps_workspaces", &d)) cfg.workspaceGap = std::clamp(static_cast<int>(std::lround(d)), 0, 200);
 	if (num("general.border_size", &d)) cfg.borderSize = static_cast<int>(d);
 	auto colour = [&](const char* key, ColourSpec* out, const char* schemeKey) {
 		if (!has(key)) return;
@@ -1665,9 +1727,25 @@ void applyValues(const QMap<QString, QString>& v, TilingConfig& cfg, const QStri
 	if (has("master.orientation")) cfg.layout.orientation = val("master.orientation").trimmed().toLower();
 	if (has("master.new_status")) cfg.layout.newStatus = val("master.new_status").trimmed().toLower();
 	if (has("master.new_on_top")) cfg.layout.newOnTop = truthy(val("master.new_on_top"));
-	if (has("animations.enabled")) cfg.animations = truthy(val("animations.enabled"));
+	if (has("animations.enabled")) {
+		cfg.animations = truthy(val("animations.enabled"));
+		if (!cfg.animations) cfg.workspaceAnimations = false;
+	}
 	if (has("animations._window_enabled") && !truthy(val("animations._window_enabled"))) cfg.animations = false;
 	if (num("animations._window_speed", &d) && d > 0) cfg.animationMs = std::clamp(static_cast<int>(std::lround(d * 100.0)), 50, 1000);
+	if (has("animations._ws_enabled")) cfg.workspaceAnimations = truthy(val("animations._ws_enabled"));
+	if (num("animations._ws_speed", &d) && d > 0) cfg.workspaceAnimMs = std::clamp(static_cast<int>(std::lround(d * 48.0)), 120, 650);
+	if (has("animations._ws_style") && !val("animations._ws_style").trimmed().isEmpty()) {
+		cfg.workspaceAnimStyle = val("animations._ws_style").trimmed().toLower();
+	}
+	if (has("animations._ws_bezier")) {
+		const auto bp = val("animations._ws_bezier").split(',');
+		if (bp.size() == 4) {
+			bool ok0 = false, ok1 = false, ok2 = false, ok3 = false;
+			double b0 = bp[0].toDouble(&ok0), b1 = bp[1].toDouble(&ok1), b2 = bp[2].toDouble(&ok2), b3 = bp[3].toDouble(&ok3);
+			if (ok0 && ok1 && ok2 && ok3) cfg.workspaceBezier = {b0, b1, b2, b3};
+		}
+	}
 	if (has("input.follow_mouse")) {
 		if (num("input.follow_mouse", &d)) cfg.followMouse = static_cast<int>(d);
 		else cfg.followMouse = truthy(val("input.follow_mouse")) ? 1 : 0;
@@ -1924,6 +2002,13 @@ void applyTilingJson(const QJsonObject& o, TilingConfig& cfg) {
 	}
 	if (o.contains("animations")) cfg.animations = o.value("animations").toBool(cfg.animations);
 	if (o.contains("animationMs")) cfg.animationMs = std::clamp(o.value("animationMs").toInt(cfg.animationMs), 0, 1000);
+	for (const char* k: {"desktopSwitchAnimation", "workspaceAnimations"}) {
+		if (o.contains(QLatin1String(k)) && o.value(QLatin1String(k)).isBool())
+			cfg.workspaceAnimations = o.value(QLatin1String(k)).toBool(cfg.workspaceAnimations);
+	}
+	if (o.contains("workspaceAnimationMs")) cfg.workspaceAnimMs = std::clamp(o.value("workspaceAnimationMs").toInt(cfg.workspaceAnimMs), 100, 800);
+	if (o.contains("workspaceAnimationStyle")) cfg.workspaceAnimStyle = o.value("workspaceAnimationStyle").toString(cfg.workspaceAnimStyle).toLower();
+	if (o.contains("workspaceGap")) cfg.workspaceGap = std::clamp(o.value("workspaceGap").toInt(cfg.workspaceGap), 0, 200);
 	if (o.contains("preserveSplit")) cfg.layout.preserveSplit = o.value("preserveSplit").toBool();
 	if (o.contains("mfact")) cfg.layout.mfact = o.value("mfact").toDouble(cfg.layout.mfact);
 	if (o.contains("orientation")) cfg.layout.orientation = o.value("orientation").toString().toLower();

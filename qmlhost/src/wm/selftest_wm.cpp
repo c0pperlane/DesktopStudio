@@ -21,6 +21,7 @@
 #include "manager.hpp"
 #include "policy.hpp"
 #include "modules/desktop/common.hpp"
+#include "modules/desktop/switchanim.hpp"
 #include "rules.hpp"
 #include "win/wmhelper.hpp"
 #include <dwmapi.h>
@@ -1495,6 +1496,75 @@ addCustomGlobal("U", "quickshell:customPanel")
 		bool fmAllOk = parseFmOk && freeFromStaging && freeFromTaskbar && freeFromStudio && freeFromAdmin7z &&
 		               blocksMenu && blocksAltTab && blocksStart && blocksFsGame && blocksOwnedPopup && hoverAllows;
 		check("focus follows mouse: dotfiles follow_mouse bool/numeric parsing and hover from unmanaged windows", fmAllOk, {});
+
+		// 5. Desktop switch animation geometry (slide / slidevert / slidefade / fade) & live sidecar toggle
+		{
+			desktop::SwitchAnimParams sp;
+			sp.style = "slide";
+			sp.gapLogicalPx = 20;
+			sp.bezier = {0.05, 0.9, 0.1, 1.0};
+			const QSize screenSz(1920, 1080);
+
+			auto f0 = desktop::computeSwitchFrame(screenSz, 1, 0.0, sp, 1.0);
+			auto fMid = desktop::computeSwitchFrame(screenSz, 1, 0.5, sp, 1.0);
+			auto f1 = desktop::computeSwitchFrame(screenSz, 1, 1.0, sp, 1.0);
+			auto bMid = desktop::computeSwitchFrame(screenSz, -1, 0.5, sp, 1.0);
+			bool slideOk = f0.fromPos == QPoint(0, 0) && f0.toPos == QPoint(1940, 0) &&
+			               f1.fromPos == QPoint(-1940, 0) && f1.toPos == QPoint(0, 0) &&
+			               fMid.fromPos.x() < -500 && fMid.toPos.x() > 0 && fMid.gapRect.width() == 20 &&
+			               bMid.fromPos.x() > 500 && bMid.toPos.x() < 0;
+
+			sp.style = "slidevert";
+			auto v0 = desktop::computeSwitchFrame(screenSz, 1, 0.0, sp, 1.0);
+			auto v1 = desktop::computeSwitchFrame(screenSz, 1, 1.0, sp, 1.0);
+			bool vertOk = v0.fromPos == QPoint(0, 0) && v0.toPos == QPoint(0, 1100) &&
+			              v1.fromPos == QPoint(0, -1100) && v1.toPos == QPoint(0, 0);
+
+			sp.style = "slidefade";
+			auto sf0 = desktop::computeSwitchFrame(screenSz, 1, 0.0, sp, 1.0);
+			auto sf1 = desktop::computeSwitchFrame(screenSz, 1, 1.0, sp, 1.0);
+			bool slideFadeOk = sf0.fromAlpha == 255 && sf0.toAlpha == 0 && sf1.fromAlpha == 0 && sf1.toAlpha == 255;
+
+			sp.style = "fade";
+			auto fdMid = desktop::computeSwitchFrame(screenSz, 1, 0.5, sp, 1.0);
+			bool fadeOk = fdMid.fromPos == QPoint(0, 0) && fdMid.toPos == QPoint(0, 0) && fdMid.fromAlpha < 200 && fdMid.toAlpha == 255;
+
+			auto sidecarPath = base + "/desktop-switch-animation.json";
+			writeText(sidecarPath, R"({"desktopSwitchAnimation": false})");
+			bool sidecarOff = !desktop::isDesktopSwitchAnimationEnabled(sp, {}, sidecarPath);
+			writeText(sidecarPath, R"({"desktopSwitchAnimation": true})");
+			bool sidecarOn = desktop::isDesktopSwitchAnimationEnabled(sp, {}, sidecarPath);
+			auto shellOverrideDir = base + "/dswitch-shell";
+			QDir().mkpath(shellOverrideDir);
+			writeText(shellOverrideDir + "/shell.json", R"({"desktopSwitchAnimation": false})");
+			bool shellWins = !desktop::isDesktopSwitchAnimationEnabled(sp, shellOverrideDir, sidecarPath);
+
+			check("desktop switch animation: slide, slidevert, slidefade and fade geometry and sidecar toggle",
+			      slideOk && vertOk && slideFadeOk && fadeOk && sidecarOff && sidecarOn && shellWins, {});
+
+			QString surfDetail;
+			bool surfOk = desktop::selfTestTransitionSurface(&surfDetail);
+			check("desktop switch animation: Win32 non-activating click-through transition surface renders cleanly", surfOk, surfDetail);
+
+			TilingConfig wsLua = defaultTilingConfig();
+			applyHyprConfig(FileSet {{"hyprland.lua",
+			                          "hl.config({ general = { gaps_workspaces = 32 }, animations = { enabled = true } })\n"
+			                          "hl.curve(\"smoothWs\", { type = \"bezier\", points = { { 0.12, 0.85 }, { 0.15, 1.0 } } })\n"
+			                          "hl.animation({ leaf = \"workspaces\", enabled = true, speed = 6, bezier = \"smoothWs\", style = \"slidevert\" })\n"}},
+			                wsLua);
+
+			TilingConfig wsConf = defaultTilingConfig();
+			applyHyprConfig(FileSet {{"hyprland.conf",
+			                          "general {\n  gaps_workspaces = 18\n}\n"
+			                          "animations {\n  enabled = true\n  bezier = customCurve, 0.1, 0.8, 0.2, 1.0\n  animation = workspaces, 1, 5, customCurve, slidefade\n}\n"}},
+			                wsConf);
+
+			bool parsedWsOk = wsLua.workspaceAnimations && wsLua.workspaceGap == 32 && wsLua.workspaceAnimStyle == "slidevert" &&
+			                  wsLua.workspaceAnimMs == 288 && std::abs(wsLua.workspaceBezier[0] - 0.12) < 1e-6 &&
+			                  wsConf.workspaceAnimations && wsConf.workspaceGap == 18 && wsConf.workspaceAnimStyle == "slidefade" &&
+			                  wsConf.workspaceAnimMs == 240 && std::abs(wsConf.workspaceBezier[1] - 0.8) < 1e-6;
+			check("tiling config: Hyprland workspaces animation curve, speed, style and gaps_workspaces parsed", parsedWsOk, {});
+		}
 	}
 
 	// ---- renders: sample 5-window workspace -----------------------------------------------------

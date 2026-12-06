@@ -2531,6 +2531,30 @@ void syncRuntimeGpuSidecar()
             out["forceIgpu"] = true;
         writeAtomic(sidecar, json::dump(out), false);
     }
+
+    // Mirror desktopSwitchAnimation into desktop-switch-animation.json so QmlHost shells follow it live.
+    const std::wstring dsSidecar = join(home, L"desktop-switch-animation.json");
+    bool havePrevDs = false, prevDsAnim = true;
+    std::string rawDs;
+    if (readBytes(dsSidecar, rawDs, 16384))
+    {
+        try
+        {
+            auto parsedDs = json::parse(rawDs);
+            if (parsedDs.object.find("desktopSwitchAnimation") != parsedDs.object.end())
+            {
+                havePrevDs = true;
+                prevDsAnim = parsedDs.get("desktopSwitchAnimation").flag(true);
+            }
+        }
+        catch (...) {}
+    }
+    if (!havePrevDs || prevDsAnim != current.desktopSwitchAnimation)
+    {
+        Value outDs;
+        outDs["desktopSwitchAnimation"] = current.desktopSwitchAnimation;
+        writeAtomic(dsSidecar, json::dump(outDs), false);
+    }
 }
 
 // Immediately evacuates all D3D11/DXGI resources off the discrete GPU onto the iGPU before
@@ -5598,6 +5622,27 @@ int acceptance(const std::wstring &dir)
             modeValid &= rejected;
         }
         add("gpuModeProfileValidation", modeValid);
+
+        bool dsAnimValid = false;
+        try
+        {
+            auto defDs = profileFrom(R"({"version":1,"widgets":[]})");
+            auto onDs = profileFrom(R"({"version":1,"desktopSwitchAnimation":true,"widgets":[]})");
+            auto offDs = profileFrom(R"({"version":1,"desktopSwitchAnimation":false,"widgets":[]})");
+            dsAnimValid = defDs.desktopSwitchAnimation && onDs.desktopSwitchAnimation && !offDs.desktopSwitchAnimation;
+        }
+        catch (...)
+        {
+            dsAnimValid = false;
+        }
+        for (const char *badDs : {R"({"version":1,"desktopSwitchAnimation":"yes","widgets":[]})",
+                                  R"({"version":1,"desktopSwitchAnimation":1,"widgets":[]})"})
+        {
+            bool rejected = false;
+            try { profileFrom(badDs); } catch (const std::exception &) { rejected = true; }
+            dsAnimValid &= rejected;
+        }
+        add("desktopSwitchAnimationValidation", dsAnimValid);
 
         auto savedProfile = current;
         current = profileFrom(

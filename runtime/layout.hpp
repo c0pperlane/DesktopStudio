@@ -114,6 +114,7 @@ struct Profile
     std::string gpuMode = "igpu";
     // Motion across the desktop: hover, lyric and panel transitions and fit-content resizing.
     bool animations = true;
+    bool desktopSwitchAnimation = true;
     std::vector<Widget> widgets;
 };
 inline unsigned color(const Value &v, unsigned fallback)
@@ -317,6 +318,7 @@ inline Profile profileFrom(std::string bytes)
     p.dockRadius=barDip("dockRadius",0,64,-1);
     p.highlightBlur=profileFlag(p.doc,"highlightBlur").value_or(false);
     p.animations=profileFlag(p.doc,"animations").value_or(true);
+    p.desktopSwitchAnimation=profileFlag(p.doc,"desktopSwitchAnimation").value_or(true);
     // Blur source: "auto" (live on power, desktop on battery), "live" or "desktop".
     {
         const auto &mode=p.doc.get("blurMode");

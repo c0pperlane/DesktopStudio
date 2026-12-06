@@ -208,6 +208,7 @@ namespace DesktopStudio
             BarSpacing.Validate(obj);
             LidFoldSettings.Validate(obj);
             GpuSettings.Validate(obj);
+            DesktopSwitchSettings.Validate(obj);
             ValidateStyle(theme);
             UpgradePresetColors(theme);
             IList list = obj.ContainsKey("widgets") ? obj["widgets"] as IList : null;
