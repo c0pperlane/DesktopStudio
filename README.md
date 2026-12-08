@@ -185,6 +185,22 @@ See [the QML shell guide](qmlhost/README.md) for writing shells, and [the design
   - `runtime.log` sits next to the profile and records each start and the reason for each exit.
   - Crash dumps go to `%LOCALAPPDATA%\DesktopStudio\crashes`, which keeps the latest five.
 
+## Showcase
+
+Desktop Studio runs Quickshell and Hyprland dotfiles through QmlHost on Windows. These renders show two upstream configurations, Caelestia and end-4, running that way.
+
+| Caelestia shell | Caelestia dashboard |
+| --- | --- |
+| ![Caelestia shell bar with workspaces, media and system tray over its black-hole wallpaper](docs/screenshots/caelestia-shell.png) | ![Caelestia dashboard with calendar, weather and quick settings](docs/screenshots/caelestia-dashboard.png) |
+
+| end-4 Illogical Impulse | end-4 Waffle |
+| --- | --- |
+| ![end-4 Illogical Impulse desktop with its top bar and launcher](docs/screenshots/end4-ii.png) | ![end-4 Waffle Windows 11-style taskbar with running apps and system tray](docs/screenshots/end4-waffle.png) |
+
+![end-4 standalone Settings window](docs/screenshots/end4-settings.png)
+
+Caelestia ([caelestia-dots/shell](https://github.com/caelestia-dots/shell)) and end-4 dots-hyprland ([end-4/dots-hyprland](https://github.com/end-4/dots-hyprland)) are third-party projects. These images are renders of their upstream configurations through Desktop Studio's QmlHost on Windows; the wallpapers are the upstream example assets. Desktop Studio is not affiliated with either project.
+
 ## Build and verify
 
 Run from PowerShell on x64 Windows. The build uses the system .NET Framework 4.x C# compiler for WPF Studio and the Windows helpers, LLVM-MinGW for the native C++ renderer, and Wasmtime for isolated addons. The fetch step downloads the pinned compiler and Wasmtime archives and verifies their SHA-256 hashes.
