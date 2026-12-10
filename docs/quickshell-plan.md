@@ -28,7 +28,7 @@ Let users write ("vibecode") their own shell UI in QML, Quickshell-style, and ru
 
 ## 3. What the two target configs actually use
 
-| | caelestia-dots/shell (commit `77a7e1e`) | end_4 dots-hyprland `ii` (commit `21733c3`) |
+| | caelestia-dots/shell (commits `77a7e1e` and `872554e`) | end_4 dots-hyprland `ii` (commit `21733c3`) |
 |---|---|---|
 | Size | 282 QML files, about 40k lines, plus its own C++ plugin (about 21k lines, 12 `Caelestia.*` modules) | 586 QML files, about 57k lines, no C++ plugin |
 | Qt | ≥ 6.9, Quickshell git pin `9b0f339` | **≥ 6.10** (`Qt.labs.synchronizer`), Qt5Compat.GraphicalEffects (68 imports), Kirigami.Icon, KSyntaxHighlighting |
@@ -211,7 +211,7 @@ Measured on 2026-11-29 (Windows 11 build 26300, Qt 6.10.3, Quickshell base `9b0f
 | Config | `--check` (supported / partial / stub / missing) | Renders (`--acceptance`) | Real data |
 |---|---|---|---|
 | samples: hello-bar, caelestia-lite, services-demo, workspaces-demo | 8/0/0/0, 10/7/0/0, 13/7/0/0, 4/6/0/0 | all pass | yes: battery, audio, media with art, Wi-Fi list, Bluetooth, virtual desktops, windows, tray |
-| caelestia @77a7e1e (282 QML files) | 77 / 28 / 4 / 4 (missing: the asdbctl, swappy and xmllint commands, and an alias `i`) | bar, dashboard, launcher | workspaces, window icons, tray, network, audio, media, launcher apps with icons, avatar, palette scheme |
+| caelestia @872554e (282 QML files) | 78 / 31 / 0 / 2 (missing: asdbctl and xmllint; `i` is a shell alias) | bar, dashboard, launcher, sidebar | workspaces with address API, window icons, tray, network, audio, media, launcher apps with icons, avatar, palette scheme, bundled icon fonts |
 | end_4 ii @21733c3 (589 QML files) | 118 / 19 / 7 / 13 (missing commands: grim, ydotool, hyprpicker, cava, easyeffects, flatpak, magick, trans, secret-tool, hyprlock, hyprsunset, identify, fprintd-list) | bar | workspaces with app icons, media, resources, clock, tray |
 | end_4 waffle (Windows 11 look) | same tree as ii | taskbar | Start, search, task view, task buttons with app icons, tray, clock |
 
@@ -231,7 +231,7 @@ Measured on 2026-11-29 (Windows 11 build 26300, Qt 6.10.3, Quickshell base `9b0f
 - **Media feed in exclusive mode:** caelestia's visualiser/beat feed registers QmlHost as a Media.exe consumer (`media-session\consumer-<pid>.json`, read by the runtime; only `bin\qt\QmlHostCore.exe` counts), so Media.exe runs while Desktop Studio's own widgets are off. A crashed host's file stays until the runtime next re-reads the folder (it then drops dead pids).
 - **Exclusive mode and preloaded panels:** Switching into QML exclusive mode sends `DesktopStudio.ClosePanel.1` to resident `Panels.exe` windows (`start`, `control`, `tray`) so they exit cleanly instead of hiding, and nothing new is preloaded while exclusive.
 - **DesktopEntries** have no desktop actions, and categories are guessed from names.
-- **Fonts are not shipped:** Material Symbols, Rubik, Google Sans Flex and Nerd Fonts must be put in the shell's `home\.local\share\fonts` (automatically imported when included in a dotfiles archive).
+- **Fonts:** Material Symbols Rounded, Rubik and CaskaydiaCove NF ship in `bin\fonts` and load for every shell, so imported caelestia/end-4 icon ligatures work on a fresh device. Google Sans Flex is bundled by caelestia itself. Extra fonts can still be put in the shell's `home\.local\share\fonts` or imported with a dotfiles archive.
 - **Qt 6.10 workarounds:** caelestia and end-4 overlays (`--apply-compat`) and the `DoubleSpinBox` / `RectangularShadow` polyfills bridge Qt 6.11 QML syntax on Qt 6.10.3, and vendored `rounded-polygon-qmljs` populates empty `shapes` submodule directories automatically.
 - **Renders:** windows never show under `--render` (including Qt `ApplicationWindow` standalone apps such as `settings.qml` and `welcome.qml`), and the host polishes items while the scene settles.
 - **Hot reload:** re-saving a file with its old content after a failed reload does not reload (upstream behaviour).

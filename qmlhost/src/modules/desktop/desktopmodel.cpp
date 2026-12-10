@@ -461,6 +461,9 @@ void DesktopModel::refreshWorkspaces() {
 	}
 	if (cur != this->mCurrent) {
 		this->mCurrent = cur;
+		// Also covers switches done through Task View / Win+Ctrl+Arrow, not only our dispatch:
+		// focus grabs ignore the foreground handoff for a moment (see HyprlandFocusGrab).
+		this->mLastSwitchTimer.restart();
 		auto name = this->workspaceName(cur);
 		emit this->rawEvent("workspace", name);
 		emit this->rawEvent("workspacev2", QString("%1,%2").arg(cur).arg(name));

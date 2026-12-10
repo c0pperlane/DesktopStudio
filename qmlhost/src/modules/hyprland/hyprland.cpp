@@ -272,6 +272,9 @@ void HyprState::syncWorkspaces() {
 			w->setId(info.id);
 		}
 		w->setName(info.name);
+		// Hyprland 0.58+ identifies normal workspaces by their numeric address string ("1", "2", …).
+		// caelestia @872554e compares monitor.activeWorkspace.address with the bar's ws addresses.
+		w->setAddress(QString::number(info.id));
 		next.append(w);
 	}
 	auto old = this->workspaces.valueList();
@@ -301,6 +304,7 @@ void HyprState::syncToplevel(quintptr hwnd) {
 	}
 	t->setMonitor(mon);
 	auto wsName = ws ? ws->name() : QString::number(wsId);
+	auto wsAddress = ws ? ws->address() : QString::number(wsId);
 	// Tiling (src/wm) knows the real floating / pseudo / fullscreen state; without it every
 	// window floats (maximized and full-screen ones count as fullscreen 1 / 2).
 	bool floating = !info->maximized && !info->fullscreen;
@@ -318,7 +322,7 @@ void HyprState::syncToplevel(quintptr hwnd) {
 	    {"hidden", info->minimized},
 	    {"at", QVariantList {info->rect.x(), info->rect.y()}},
 	    {"size", QVariantList {info->rect.width(), info->rect.height()}},
-	    {"workspace", QVariantMap {{"id", wsId}, {"name", wsName}}},
+	    {"workspace", QVariantMap {{"id", wsId}, {"name", wsName}, {"address", wsAddress}}},
 	    {"floating", floating},
 	    {"pseudo", pseudo},
 	    {"monitor", info->monitorId},
@@ -444,7 +448,11 @@ void HyprState::syncFocus() {
 		}
 		const QRect phys = monInfo && monInfo->physicalGeometry.isValid() ? monInfo->physicalGeometry
 		                 : (monInfo ? monInfo->geometry : QRect(m->x(), m->y(), m->width(), m->height()));
-		QVariantMap ws {{"id", focusedWs ? focusedWs->id() : 0}, {"name", focusedWs ? focusedWs->name() : QString()}};
+		QVariantMap ws {
+		    {"id", focusedWs ? focusedWs->id() : 0},
+		    {"name", focusedWs ? focusedWs->name() : QString()},
+		    {"address", focusedWs ? focusedWs->address() : QString()},
+		};
 		m->setLastIpcObject(QVariantMap {
 		    {"id", m->id()},
 		    {"name", m->name()},
@@ -458,7 +466,7 @@ void HyprState::syncFocus() {
 		    {"x", phys.x()},
 		    {"y", phys.y()},
 		    {"activeWorkspace", ws},
-		    {"specialWorkspace", QVariantMap {{"id", 0}, {"name", ""}}},
+		    {"specialWorkspace", QVariantMap {{"id", 0}, {"name", ""}, {"address", ""}, {"type", ""}}},
 		    {"reserved", reservedForMonitor(monInfo, model->isFake())},
 		    {"scale", m->scale()},
 		    {"transform", 0},
@@ -485,6 +493,8 @@ void HyprState::syncFocus() {
 		w->setLastIpcObject(QVariantMap {
 		    {"id", w->id()},
 		    {"name", w->name()},
+		    {"address", w->address()},
+		    {"type", "workspace"},
 		    {"monitor", focusedMon ? focusedMon->name() : QString()},
 		    {"monitorID", focusedMon ? focusedMon->id() : 0},
 		    {"windows", static_cast<int>(w->toplevelModel().valueList().size())},

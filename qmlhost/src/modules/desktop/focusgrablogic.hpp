@@ -38,7 +38,11 @@ inline bool clearOnPress(const QList<WindowShape>& windows, QPoint physicalPos) 
 
 // The foreground window changed to `fg`. Events for the window that was already in front when
 // the grab started are ignored for `graceMs` (a late event, or an activation Windows refused).
-inline bool clearOnForeground(quintptr fg, const QList<quintptr>& grabWindows, quintptr fgAtStart, qint64 msSinceStart, qint64 graceMs = 400) {
+// A virtual-desktop switch is not an outside click: Windows hands the foreground to a window on
+// the other desktop, and clearing the grab there closes caelestia's sidebar/drawers mid-switch.
+inline bool clearOnForeground(quintptr fg, const QList<quintptr>& grabWindows, quintptr fgAtStart, qint64 msSinceStart,
+                              bool desktopSwitchRecent = false, qint64 graceMs = 400) {
+	if (desktopSwitchRecent) return false;
 	if (fg == 0 || grabWindows.contains(fg)) return false;
 	if (fg == fgAtStart && msSinceStart < graceMs) return false;
 	return true;

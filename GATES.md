@@ -68,3 +68,13 @@ Scope: Complete the QML and Hyprland dotfiles parsers, fix desktop workspace app
   CHECK: node tests/gates/verify-multimonitor.mjs
   EXPECT: GATE_MULTIMONITOR_ALL_PASSED
   EVIDENCE: automatic-evidence=v1; definition-sha256=1b6413b0e1b74638e4b9688feb51ae3430f4aedebb017b7ace5d439fe1471b40; exit=0; EXPECT=matched; output-sha256=701c64da02d3b87b65270e9d57ef3f7dcf8b1d3665e7cc3f92f808ce3c0123f2; output-bytes=29; shell=C:\WINDOWS\system32\cmd.exe; cwd=D:\DesktopStudio; path=a367c6da23f0/32 entries
+
+- [x] G13: Fresh caelestia import loads bundled Material Symbols/Rubik fonts and the latest upstream workspace address API, so icons render and workspace indicators populate without manual font copies
+  CHECK: node tests/gates/verify-caelestia-native.mjs
+  EXPECT: GATE_CAELESTIA_NATIVE_ALL_PASSED
+  EVIDENCE: automatic-evidence=v1; definition-sha256=63174d15396ae430fc0797f06ce2df3b39f95a497455b35b9a27a0ca1ba23f18; exit=0; EXPECT=matched; output-sha256=0d120380c570dcc4621d79ee183e199d3377c4bdfb92eb79b34acfb6f3f8f9f6; output-bytes=33; shell=C:\WINDOWS\system32\cmd.exe; cwd=D:\DesktopStudio; path=57d92c625517/29 entries
+
+- [x] G14: Switching virtual desktops re-pins/re-shows QML shell surfaces and does not clear an open drawer's focus grab, so the sidebar/bar survive Win+1 -> Win+2 -> Win+1
+  CHECK: node tests/gates/verify-desktop-switch-recovery.mjs
+  EXPECT: GATE_DESKTOP_SWITCH_RECOVERY_ALL_PASSED
+  EVIDENCE: automatic-evidence=v1; definition-sha256=20641695865629eb57d9bf4d16f4249d26e0812dd5ff0ef68223d893601542a7; exit=0; EXPECT=matched; output-sha256=76e5274b7ff499c7ec4905b5a274a56b418013a3fd3a327010586c5c86774e9f; output-bytes=40; shell=C:\WINDOWS\system32\cmd.exe; cwd=D:\DesktopStudio; path=57d92c625517/29 entries

@@ -116,8 +116,9 @@ Step "Staging deploy to $OutDir"
 $qtOut = Join-Path $OutDir 'qt'
 $lic = Join-Path $OutDir 'licenses'
 # Replace only what this script owns: -OutDir may be the shared bin\ (renders\ in out\ is kept too).
-$owned = @('QmlHost.exe', 'QmlHostWmHelper.exe', 'qt', 'samples', 'licenses\Qt', 'licenses\Quickshell-*', 'licenses\Caelestia-*',
-           'licenses\M3Shapes-*', 'licenses\rgbcx-*', 'licenses\MaterialColorUtilities-*', 'licenses\RoundedPolygonQmlJs-*', 'licenses\MSVC-*')
+$owned = @('QmlHost.exe', 'QmlHostWmHelper.exe', 'qt', 'fonts', 'samples', 'licenses\Qt', 'licenses\Quickshell-*', 'licenses\Caelestia-*',
+           'licenses\M3Shapes-*', 'licenses\rgbcx-*', 'licenses\MaterialColorUtilities-*', 'licenses\RoundedPolygonQmlJs-*', 'licenses\MSVC-*',
+           'licenses\fonts')
 foreach ($o in $owned) {
     Get-Item (Join-Path $OutDir $o) -Force -ErrorAction SilentlyContinue | Remove-Item -Recurse -Force
 }
@@ -184,6 +185,20 @@ if (Test-Path $modSrc) {
         $t = [Text.RegularExpressions.Regex]::Replace($t, '(exports: \["Quickshell\._Window/PanelWindow 0\.0"\]\r?\n)\s*isCreatable: false\r?\n', '$1')
         [IO.File]::WriteAllText($winTypes, $t, (New-Object Text.UTF8Encoding $false))
     }
+}
+
+# Bundled shell fonts (Material Symbols Rounded, Rubik, CaskaydiaCove NF). QmlHost loads them
+# for every shell before QML starts, so caelestia/end-4 render icon ligatures on a fresh device.
+$fontsSrc = Join-Path $Root 'assets\fonts'
+if (Test-Path -LiteralPath $fontsSrc) {
+    $fontsOut = Join-Path $OutDir 'fonts'
+    New-Item -ItemType Directory -Force $fontsOut | Out-Null
+    Copy-Item -Path (Join-Path $fontsSrc '*') -Destination $fontsOut -Force
+    $fontLic = Join-Path $lic 'fonts'
+    New-Item -ItemType Directory -Force $fontLic | Out-Null
+    Copy-Item -Path (Join-Path $fontsSrc '*LICENSE*'), (Join-Path $fontsSrc '*OFL*'), (Join-Path $fontsSrc 'README.md') -Destination $fontLic -Force -ErrorAction SilentlyContinue
+} else {
+    Write-Warning "No bundled fonts at $fontsSrc; imported shells may show icon names as text."
 }
 
 # Samples (bundled shells; --acceptance finds them in qt\samples) and licenses. Only the

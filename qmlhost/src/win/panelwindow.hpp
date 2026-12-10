@@ -130,6 +130,8 @@ private slots:
 	void onAppBarPosChangedDebounced();
 	void onExplorerRestarted();
 	void onTrackedScreenDestroyed(QObject* screen);
+	void onDesktopChanged();
+	void recoverAfterDesktopSwitch();
 
 private:
 	void updateScreen();
@@ -163,6 +165,7 @@ private:
 	QTimer maskTimer;
 	QTimer mAppBarDebounceTimer;
 	QTimer mAppBarPosChangedTimer;
+	QTimer mDesktopSettleTimer;
 	int mPendingAppBarEdge = -1;
 	int mPendingAppBarThickness = -1;
 	bool focusWanted = false;

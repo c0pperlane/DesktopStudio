@@ -9,6 +9,7 @@
 #include <qguiapplication.h>
 #include <qloggingcategory.h>
 #include <qqmlengine.h>
+#include <qquickitem.h>
 #include <qtimer.h>
 #include <QtGui/qscreen_platform.h>
 
@@ -17,6 +18,7 @@
 #include <shellapi.h>
 
 #include "appbar.hpp"
+#include "panellogic.hpp"
 #include "core/dshooks.hpp"
 #include "core/qmlscreen.hpp"
 #include "host/gamemode.hpp"
@@ -205,6 +207,11 @@ WinPanelWindow::WinPanelWindow(QObject* parent): ProxyWindowBase(parent) {
 	this->mAppBarPosChangedTimer.setSingleShot(true);
 	this->mAppBarPosChangedTimer.setInterval(150);
 	QObject::connect(&this->mAppBarPosChangedTimer, &QTimer::timeout, this, &WinPanelWindow::onAppBarPosChangedDebounced);
+
+	// One extra recovery after Windows' ~280 ms desktop-switch animation settles.
+	this->mDesktopSettleTimer.setSingleShot(true);
+	this->mDesktopSettleTimer.setInterval(360);
+	QObject::connect(&this->mDesktopSettleTimer, &QTimer::timeout, this, &WinPanelWindow::recoverAfterDesktopSwitch);
 }
 
 WinPanelWindow::~WinPanelWindow() {
@@ -283,6 +290,15 @@ void WinPanelWindow::connectWindow() {
 		    &WinPanelWindow::onExplorerRestarted,
 		    Qt::UniqueConnection
 		);
+		// Win+1 -> Win+2 -> Win+1: Windows can hide/cloak shell surfaces for the duration of the
+		// native switch. QML's `visible` is unchanged, so re-assert the native side here.
+		QObject::connect(
+		    desktop::DesktopModel::instance(),
+		    &desktop::DesktopModel::currentWorkspaceChanged,
+		    this,
+		    &WinPanelWindow::onDesktopChanged,
+		    Qt::UniqueConnection
+		);
 	}
 	this->window->setProperty("_dsRenderLayer", this->effectiveLayer());
 
@@ -302,6 +318,40 @@ void WinPanelWindow::onExplorerRestarted() {
 		this->releaseAppBar();
 		this->updateDimensions();
 	}
+}
+
+void WinPanelWindow::onDesktopChanged() {
+	if (this->window == nullptr || renderMode()) return;
+	this->recoverAfterDesktopSwitch();
+	this->mDesktopSettleTimer.start();
+}
+
+void WinPanelWindow::recoverAfterDesktopSwitch() {
+	if (this->window == nullptr || renderMode() || !this->window->isVisible()) return;
+	auto* h = static_cast<HWND>(this->hwnd());
+	bool nativeVisible = h != nullptr && IsWindowVisible(h);
+	DWORD cloaked = 0;
+	if (h != nullptr) DwmGetWindowAttribute(h, DWMWA_CLOAKED, &cloaked, sizeof(cloaked));
+	const auto fix = panelSurfaceFix(true, nativeVisible, cloaked != 0, true);
+	if (fix == PanelSurfaceFix::None) return;
+
+	if (h != nullptr && fix == PanelSurfaceFix::ShowRepinAndRepaint) {
+		// Do not activate: the foreground belongs to the app on the desktop we just entered.
+		ShowWindowAsync(h, SW_SHOWNOACTIVATE);
+	}
+	if (h != nullptr) {
+		auto* model = desktop::DesktopModel::instance();
+		if (model->pinWindow(reinterpret_cast<quintptr>(h))) {
+			this->mPinnedHwnd = h;
+		} else if (!nativeVisible) {
+			// Pinning can fail right after Explorer/virtual-desktop COM changes. At least bring
+			// this shell surface to the desktop the user is looking at instead of leaving it lost.
+			model->moveWindowToCurrentDesktop(reinterpret_cast<quintptr>(h));
+		}
+	}
+	this->applyNativeStyle(true);
+	if (this->window->contentItem() != nullptr) this->window->contentItem()->update();
+	this->window->requestUpdate();
 }
 
 void WinPanelWindow::updateFlags() {

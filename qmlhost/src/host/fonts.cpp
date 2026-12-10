@@ -4,7 +4,10 @@
 // installed on the machine):
 //   <configDir>\**\*.ttf|otf|ttc   fonts shipped inside the config (skips .git and node_modules)
 //   <home>\.local\share\fonts\**   and <home>\.fonts\**   the fake HOME's user font dirs
+//   <host>\fonts\**                the fonts bundled with Desktop Studio (Material Symbols Rounded,
+//                                  Rubik, CaskaydiaCove NF); <host> is bin\ or bin\qt for QmlHostCore
 //   %QMLHOST_FONT_DIRS%            extra ';'-separated dirs (dev/test: qmlhost\.tools\fonts)
+#include <qcoreapplication.h>
 #include <qcryptographichash.h>
 #include <qdir.h>
 #include <qdiriterator.h>
@@ -31,6 +34,13 @@ int loadShellFonts(const QString& configDir, const QString& homeDir) {
 	QStringList roots;
 	if (!configDir.isEmpty()) roots << configDir;
 	if (!homeDir.isEmpty()) roots << homeDir + "/.local/share/fonts" << homeDir + "/.fonts";
+	// Deployed layout: bin\QmlHost.exe launches bin\qt\QmlHostCore.exe; fonts live in bin\fonts.
+	const auto appDir = QCoreApplication::applicationDirPath();
+	if (!appDir.isEmpty()) {
+		roots << appDir + "/fonts" << appDir + "/../fonts";
+		// A dev/monorepo run from qmlhost\out\qt reaches qmlhost\assets\fonts two levels up.
+		roots << appDir + "/../../assets/fonts";
+	}
 	for (const auto& d: qEnvironmentVariable("QMLHOST_FONT_DIRS").split(';', Qt::SkipEmptyParts)) roots << d.trimmed();
 
 	QSet<QByteArray> seenHashes;

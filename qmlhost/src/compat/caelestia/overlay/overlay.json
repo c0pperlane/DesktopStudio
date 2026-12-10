@@ -3,7 +3,8 @@
   "id": "caelestia",
   "name": "caelestia-shell (caelestia-dots/shell)",
   "testedCommits": [
-    "77a7e1e7acd35581dd278cd97de25f1e889c0a7c"
+    "77a7e1e7acd35581dd278cd97de25f1e889c0a7c",
+    "872554e622350aec3d1364c37710e450f3a83ff5"
   ],
   "comment": "Compat overlay applied by `QmlHost --apply-compat <configDir>` to a COPY of the config (Studio's importer does this at import time; user files are never edited in place). Text is matched with LF line endings and written back in the file's own EOL style. A patch whose `from` text is missing is skipped (already applied, or upstream changed) and reported. `qtBelow`: only applied when the deployed Qt is older than that version.",
   "detect": {

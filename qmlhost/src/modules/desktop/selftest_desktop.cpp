@@ -25,6 +25,7 @@
 #include "trayquit.hpp"
 #include "winrt_bridge.hpp"
 #include "common.hpp"
+#include "win/panellogic.hpp"
 
 namespace qmlhost::desktop {
 
@@ -56,6 +57,12 @@ ShellRoot {
 
 	readonly property bool fakeOk: Hyprland.workspaces.values.length === 5
 		&& Hyprland.focusedWorkspace !== null && Hyprland.focusedWorkspace.id === 3
+		&& Hyprland.focusedWorkspace.address === "3"
+		&& Hyprland.focusedWorkspace.lastIpcObject.address === "3"
+		&& Hyprland.focusedMonitor.activeWorkspace.address === "3"
+		&& Hyprland.focusedMonitor.lastIpcObject.activeWorkspace.address === "3"
+		&& Hyprland.workspaces.values[1].address === "2"
+		&& Hyprland.toplevels.values[0].lastIpcObject.workspace.address === "1"
 		&& root.evData === "3|3"
 		&& Hyprland.toplevels.values.length === 3
 		&& Hyprland.activeToplevel !== null && Hyprland.activeToplevel.title === "Browser"
@@ -451,7 +458,29 @@ void runDesktopSelfTests(const QString& tempDir, const SelfTestCheck& sink) {
 		auto laterSame = clearOnForeground(0x999, {0x100}, 0x999, 2000);
 		auto other = clearOnForeground(0x555, {0x100}, 0x999, 10);
 		auto none = clearOnForeground(0, {0x100}, 0x999, 10);
+		// A virtual-desktop switch hands the foreground to a window on the other desktop. That is
+		// not an outside click: caelestia's open sidebar must survive Win+1 -> Win+2 -> Win+1.
+		auto duringSwitch = clearOnForeground(0x555, {0x100}, 0x999, 10, true);
+		auto afterSwitch = clearOnForeground(0x555, {0x100}, 0x999, 900, false);
 		check("focus grab: foreground to a foreign window clears it (late events for the old one ignored)", !listed && !staleSame && laterSame && other && !none);
+		check("focus grab: a virtual-desktop switch does not clear the grab (sidebar survives), later focus still does",
+		      !duringSwitch && afterSwitch);
+	}
+	{
+		using qmlhost::win::PanelSurfaceFix;
+		using qmlhost::win::panelSurfaceFix;
+		auto hiddenByQml = panelSurfaceFix(false, true, false, true);
+		auto healthy = panelSurfaceFix(true, true, false, false);
+		auto switchHealthy = panelSurfaceFix(true, true, false, true);
+		auto switchHidden = panelSurfaceFix(true, false, false, true);
+		auto switchCloaked = panelSurfaceFix(true, true, true, true);
+		auto externalHidden = panelSurfaceFix(true, false, false, false);
+		check("panel recovery: hidden QML stays hidden; switch re-pins and re-shows hidden/cloaked surfaces",
+		      hiddenByQml == PanelSurfaceFix::None && healthy == PanelSurfaceFix::None &&
+		          switchHealthy == PanelSurfaceFix::RepinAndRepaint &&
+		          switchHidden == PanelSurfaceFix::ShowRepinAndRepaint &&
+		          switchCloaked == PanelSurfaceFix::ShowRepinAndRepaint &&
+		          externalHidden == PanelSurfaceFix::ShowRepinAndRepaint);
 	}
 	{
 		auto a = splitTrayTooltip("Discord\r\nNew messages\n  2 servers  ", "C:/Apps/Discord/Discord.exe");

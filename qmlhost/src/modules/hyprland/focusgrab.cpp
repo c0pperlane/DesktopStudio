@@ -11,6 +11,7 @@
 #include <windows.h>
 
 #include "modules/desktop/common.hpp"
+#include "modules/desktop/desktopmodel.hpp"
 #include "modules/desktop/focusgrablogic.hpp"
 #include "modules/desktop/hotkeys.hpp"
 #include "modules/desktop/startguard.hpp"
@@ -165,7 +166,8 @@ void HyprlandFocusGrab::onForeground(quintptr hwnd) {
 		if (win && win->handle()) listed << static_cast<quintptr>(win->winId());
 	}
 	auto since = QDateTime::currentMSecsSinceEpoch() - this->startedAt;
-	if (desktop::focusgrab::clearOnForeground(hwnd, listed, this->fgAtStart, since)) this->clear();
+	const bool switching = desktop::DesktopModel::instance()->isSwitchRecent(500);
+	if (desktop::focusgrab::clearOnForeground(hwnd, listed, this->fgAtStart, since, switching)) this->clear();
 }
 
 } // namespace qmlhost::hyprland

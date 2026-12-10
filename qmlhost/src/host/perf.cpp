@@ -971,7 +971,13 @@ bool canOpenAdapterIndex(IDXGIFactory6* f6, int index) {
 	return SUCCEEDED(hr);
 }
 
+bool currentAcPower();
+extern bool gHasExplicitGpuEnv;
+
 bool hasHealthyDiscreteAdapter() {
+	// Keep the hybrid dGPU asleep on battery (see selectAdapter): probing it opens a D3D11
+	// device, and RTX 50 laptop drivers can bugcheck during that device's deferred destruction.
+	if (!gHasExplicitGpuEnv && !currentAcPower()) return false;
 	IDXGIFactory6* f6 = nullptr;
 	if (FAILED(CreateDXGIFactory1(__uuidof(IDXGIFactory6), reinterpret_cast<void**>(&f6))) || f6 == nullptr)
 		return false;
@@ -1243,7 +1249,16 @@ QString selectAdapter(bool runMode) {
 	auto probe = probeDxgiAdapters(f6);
 	gHaveProbedDistinctDiscrete = probe.haveDistinctDiscrete;
 	gProbedHighLuid = LUID {static_cast<DWORD>(probe.highLuidLow), static_cast<LONG>(probe.highLuidHigh)};
-	gLastDiscretePresent = probe.haveDistinctDiscrete && canOpenAdapterIndex(f6, probe.highIdx);
+	const bool wantHighMode =
+	    !numeric && (gHasExplicitGpuEnv ? (envMode == "high") : (gBootGpuMode == QStringLiteral("dgpu") && !gBootForceIgpu));
+	// D3D11CreateDevice on a disconnected/hybrid NVIDIA dGPU can power it up. On battery keep it
+	// asleep (RTX 50 laptop drivers have a VIDEO_DXGKRNL_FATAL_ERROR 0x113/0x19 teardown bug);
+	// plugging in re-checks through scheduleDiscreteReconnectCheck().
+	const bool keepDgpuAsleep = !gHasExplicitGpuEnv && !currentAcPower();
+	const bool mayUseDiscrete = wantHighMode && !keepDgpuAsleep;
+	const bool discreteReady =
+	    mayUseDiscrete && probe.haveDistinctDiscrete && canOpenAdapterIndex(f6, probe.highIdx);
+	gLastDiscretePresent = discreteReady;
 
 	int chosenIdx = -1;
 	QString effectiveModeLabel;
@@ -1252,8 +1267,7 @@ QString selectAdapter(bool runMode) {
 		chosenIdx = wantIndex;
 		effectiveModeLabel = envMode;
 	} else {
-		bool wantHigh = gHasExplicitGpuEnv ? (envMode == "high") : (gBootGpuMode == QStringLiteral("dgpu") && !gBootForceIgpu);
-		if (wantHigh && probe.haveDistinctDiscrete && canOpenAdapterIndex(f6, probe.highIdx)) {
+		if (discreteReady) {
 			chosenIdx = probe.highIdx;
 			gActiveDiscrete = true;
 			effectiveModeLabel = QStringLiteral("high");
@@ -1296,14 +1310,15 @@ QString selectAdapter(bool runMode) {
 				gHaveSelectedLuid = true;
 				if (probe.haveDistinctDiscrete && sameLuid(d.AdapterLuid, gProbedHighLuid)) gActiveDiscrete = true;
 				qputenv("QT_D3D_ADAPTER_INDEX", QByteArray::number(chosenIdx));
-				result = QString("GPU: adapter %1 \"%2\" (luid 0x%3_0x%4, QMLHOST_GPU=%5, gpuMode=%6%7)")
+				result = QString("GPU: adapter %1 \"%2\" (luid 0x%3_0x%4, QMLHOST_GPU=%5, gpuMode=%6%7%8)")
 				             .arg(chosenIdx)
 				             .arg(QString::fromWCharArray(d.Description))
 				             .arg(static_cast<quint32>(d.AdapterLuid.HighPart), 8, 16, QChar('0'))
 				             .arg(d.AdapterLuid.LowPart, 8, 16, QChar('0'))
 				             .arg(effectiveModeLabel)
 				             .arg(gBootGpuMode)
-				             .arg(fallbackNote ? QStringLiteral(", fallback=igpu") : QString());
+				             .arg(fallbackNote ? QStringLiteral(", fallback=igpu") : QString())
+				             .arg(wantHighMode && keepDgpuAsleep ? QStringLiteral(", dGPU asleep on battery") : QString());
 			}
 		}
 	}

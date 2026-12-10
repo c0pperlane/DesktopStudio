@@ -206,6 +206,15 @@ int runSelfTest(const QStringList& args) {
 	}
 	r.check("--render panel + qs.components", rr.finished && rr.code == 0 && painted,
 	        QString("exit %1 %2").arg(rr.code).arg(rr.err.trimmed().left(300)));
+	// Imported Quickshell dotfiles name icon ligatures as text ("settings", "power_settings_new").
+	// Without Material Symbols Rounded those render as words. The host must find bin\fonts before
+	// QML starts, even for a shell that ships no fonts itself.
+	{
+		auto log = rr.out + rr.err;
+		r.check("bundled shell fonts load for a font-less shell (Material Symbols Rounded, Rubik)",
+		        log.contains("Material Symbols Rounded") && log.contains("Rubik"),
+		        log.contains("qmlhost.fonts") ? "font log present" : "no qmlhost.fonts line");
+	}
 
 	writeText(base + "/broken/shell.qml", "import QtQuick\nimport Quickshell\nShellRoot {\n  Item { width: }\n}\n");
 	auto rbk = runSelf({"--render", base + "/broken", base + "/broken.png"}, 60000);
