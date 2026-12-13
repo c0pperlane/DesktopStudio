@@ -109,6 +109,7 @@ public:
 	void applyFullscreenState();
 	void onAppBarPosChanged();
 	void onWindowPosChanging(void* windowPos);
+	void syncInputMask() { this->pollMask(); }
 
 signals:
 	void anchorsChanged();

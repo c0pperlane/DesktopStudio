@@ -481,6 +481,16 @@ void runDesktopSelfTests(const QString& tempDir, const SelfTestCheck& sink) {
 		          switchHidden == PanelSurfaceFix::ShowRepinAndRepaint &&
 		          switchCloaked == PanelSurfaceFix::ShowRepinAndRepaint &&
 		          externalHidden == PanelSurfaceFix::ShowRepinAndRepaint);
+		using qmlhost::win::clientPixelToLogical;
+		const QRegion mask(QRect(0, 0, 1920, 10));
+		const QPoint onTop100 = clientPixelToLogical(500, 5, 1.0);
+		const QPoint belowTop100 = clientPixelToLogical(500, 15, 1.0);
+		const QPoint onTop150 = clientPixelToLogical(750, 14, 1.5);
+		const QPoint belowTop150 = clientPixelToLogical(750, 15, 1.5);
+		const QPoint otherMon = clientPixelToLogical(-200, 5, 1.0);
+		check("input mask hit-test: client pixels convert to logical mask coords across DPI and monitors",
+		      mask.contains(onTop100) && !mask.contains(belowTop100) &&
+		          mask.contains(onTop150) && !mask.contains(belowTop150) && !mask.contains(otherMon));
 	}
 	{
 		auto a = splitTrayTooltip("Discord\r\nNew messages\n  2 servers  ", "C:/Apps/Discord/Discord.exe");

@@ -61,6 +61,13 @@
       "note": "Use Quickshell.cachePath instead of /tmp and quote the path for wl-copy stdin redirection.",
       "from": "        const tmpfile = Qt.resolvedUrl(`/tmp/caelestia-picker-${Quickshell.processId}-${Date.now()}.png`);\n        CUtils.saveItem(screencopy, tmpfile, Qt.rect(Math.ceil(rsx), Math.ceil(rsy), Math.floor(sw), Math.floor(sh)), path => {\n            if (root.loader.clipboardOnly) {\n                Quickshell.execDetached([\"sh\", \"-c\", \"wl-copy --type image/png < \" + path]);\n",
       "to": "        const tmpfile = Qt.resolvedUrl(\"file:///\" + Quickshell.cachePath(`caelestia-picker-${Quickshell.processId}-${Date.now()}.png`)); // qmlhost-compat\n        CUtils.saveItem(screencopy, tmpfile, Qt.rect(Math.ceil(rsx), Math.ceil(rsy), Math.floor(sw), Math.floor(sh)), path => {\n            if (root.loader.clipboardOnly) {\n                Quickshell.execDetached([\"sh\", \"-c\", `wl-copy --type image/png < '${path}'`]);\n"
+    },
+    {
+      "id": "drawers-no-drag-mask-padding",
+      "file": "modules/drawers/ContentWindow.qml",
+      "note": "Keep empty-workspace edges click-through on Windows instead of expanding the hidden drawer mask inward by 50px over the desktop and taskbar.",
+      "regex": "    readonly property int dragMaskPadding: \\{[^}]*return Math\\.max\\(\\.\\.\\.thresholds\\);\\n    \\}",
+      "to": "    // qmlhost-compat: keep empty-workspace edges click-through on Windows (no 50px invisible drag dead-zone)\n    readonly property int dragMaskPadding: 0"
     }
   ]
 }

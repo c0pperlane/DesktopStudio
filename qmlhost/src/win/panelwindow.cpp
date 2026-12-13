@@ -163,6 +163,9 @@ bool WinProxiedWindow::nativeEvent(const QByteArray& eventType, void* message, q
 		if (msg->message == WM_WINDOWPOSCHANGING) {
 			panel->onWindowPosChanging(reinterpret_cast<void*>(msg->lParam));
 		}
+		if (msg->message == WM_MOUSEMOVE || msg->message == WM_NCHITTEST) {
+			panel->syncInputMask();
+		}
 		if (msg->message == WM_LBUTTONDOWN || msg->message == WM_RBUTTONDOWN || msg->message == WM_MBUTTONDOWN ||
 		    msg->message == WM_POINTERDOWN || msg->message == WM_MOUSEACTIVATE) {
 			markIntent();
@@ -197,7 +200,7 @@ WinPanelWindow::WinPanelWindow(QObject* parent): ProxyWindowBase(parent) {
 	});
 	this->bcExclusionEdge.setBinding([this] { return this->bAnchors.value().exclusionEdge(); });
 
-	this->maskTimer.setInterval(33);
+	this->maskTimer.setInterval(16);
 	QObject::connect(&this->maskTimer, &QTimer::timeout, this, &WinPanelWindow::pollMask);
 
 	this->mAppBarDebounceTimer.setSingleShot(true);
@@ -479,6 +482,7 @@ void WinPanelWindow::onBackingVisibleChanged() {
 		// inspects the panel's real HMONITOR rather than primary (0,0).
 		this->updateDimensions();
 		this->applyNativeStyle(true);
+		if (this->inputMaskActive) this->pollMask();
 		QMetaObject::invokeMethod(this, "updateDimensionsSlot", Qt::QueuedConnection);
 		this->focusWanted = this->effectiveFocusable();
 		if (this->focusWanted && (this->bKeyboardFocus.value() == FocusExclusive || intentRecent()))
@@ -895,16 +899,23 @@ void WinPanelWindow::applyMask(const QRegion& mask, bool hasMask) {
 }
 
 void WinPanelWindow::pollMask() {
-	if (this->window == nullptr || !this->window->isVisible() || !this->inputMaskActive) return;
+	if (this->window == nullptr || !this->inputMaskActive) return;
+	if (!this->window->isVisible() && !this->backingWindowVisibleWanted()) return;
 	// Don't flip while a button is held (drag in progress).
 	if ((GetAsyncKeyState(VK_LBUTTON) | GetAsyncKeyState(VK_RBUTTON) | GetAsyncKeyState(VK_MBUTTON)) & 0x8000) return;
 
-	auto local = this->window->mapFromGlobal(QCursor::pos());
+	auto* h = static_cast<HWND>(this->hwnd());
+	QPoint local;
+	POINT pt {};
+	if (h != nullptr && GetCursorPos(&pt) && ScreenToClient(h, &pt)) {
+		local = clientPixelToLogical(pt.x, pt.y, this->window->devicePixelRatio());
+	} else {
+		local = this->window->mapFromGlobal(QCursor::pos());
+	}
 	auto inside = this->inputMask.contains(local);
 	auto transparent = !inside;
 	if (transparent != this->maskTransparent) {
 		this->maskTransparent = transparent;
-		auto* h = static_cast<HWND>(this->hwnd());
 		if (h != nullptr) {
 			auto ex = GetWindowLongPtrW(h, GWL_EXSTYLE);
 			if (transparent) ex |= WS_EX_TRANSPARENT | WS_EX_LAYERED;
