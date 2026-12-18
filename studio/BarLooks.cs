@@ -61,13 +61,15 @@ namespace DesktopStudio
             foreach(string surface in new[]{"top","dock"})
                 for(int i=0;i<All.Length;i++){
                     var layout=Format.Preset(Format.Presets[0]);
+                    layout["topBarEdgeStyle"]="floating";layout["dockEdgeStyle"]="floating";
+                    layout["topBarBackdrop"]="islands";layout["dockBackdrop"]="islands";
                     Apply(layout,surface,All[i]);
                     var loaded=Format.Parse(Format.JsonText(layout));
                     if(Match(loaded,surface)!=i)throw new InvalidOperationException("Bar look "+All[i].Name+" did not round trip on the "+surface+" surface.");
                     string other=surface=="top"?"dock":"top";
                     if(Format.EdgeStyle(loaded,other)!="floating" || Format.OneBar(loaded,other))throw new InvalidOperationException("Bar look changed the other bar.");
                 }
-            var custom=Format.Preset(Format.Presets[0]);custom["topBarBackdrop"]="continuous";custom["topBarOpacity"]=40;
+            var custom=Format.Preset(Format.Presets[0]);custom.Remove("topBarMaterialOpacity");custom["topBarBackdrop"]="continuous";custom["topBarOpacity"]=40;
             if(Match(custom,"top")!=-1)throw new InvalidOperationException("An unlisted shared-bar opacity is a custom bar look.");
             Apply(custom,"top",All[0]);
             if(Format.BarMaterialOpacity(custom,"top")!=40)throw new InvalidOperationException("Switching looks lost the legacy custom bar opacity.");
@@ -174,6 +176,7 @@ namespace DesktopStudio
         internal static void SelfTest()
         {
             var layout=Format.Preset(Format.Presets[0]);
+            foreach(string k in new[]{"topBarEdgeGap","topBarItemHeight","topBarThickness","topBarRadius","dockRadius"})layout.Remove(k);
             layout["dockEdgeGap"]=20;layout["dockItemHeight"]=32;layout["dockThickness"]=56;
             var loaded=Format.Parse(Format.JsonText(layout));
             if(Gap(loaded,"dock","floating")!=20 || Gap(loaded,"dock","flush")!=0 || Item(loaded,"dock")!=32 || Band(loaded,"dock")!=56)
@@ -245,6 +248,8 @@ namespace DesktopStudio
             int index=MonitorIndex;
             var original=displaySizes[index];string device=original.Item1;
             MonitorContact saved;bool had=displaySides.TryGetValue(device,out saved);
+            var keptDock=new[]{"dockEdgeGap","dockThickness","dockItemHeight"}.Where(k=>layout.ContainsKey(k)).ToDictionary(k=>k,k=>layout[k]);
+            foreach(string k in keptDock.Keys)layout.Remove(k);
             try{
                 displaySizes[index]=Tuple.Create(device,original.Item2,original.Item3,1.0);
                 var screen=new System.Drawing.Rectangle(0,0,1200,800);
@@ -270,6 +275,7 @@ namespace DesktopStudio
             }finally{
                 displaySizes[index]=original;
                 if(had)displaySides[device]=saved;else displaySides.Remove(device);
+                foreach(var pair in keptDock)layout[pair.Key]=pair.Value;
             }
         }
         void BarThicknessField(string surface)

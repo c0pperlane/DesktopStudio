@@ -6508,18 +6508,48 @@ static int runtimeMain(HINSTANCE h)
         std::wstring problems;
         if (!lifecycle::loadProfile(layoutFile, loaded, problems))
         {
-            lifecycle::log(L"not started: no usable profile (" + problems + L")");
-            CloseHandle(single);
-            lifecycle::noticeBeforeExit(L"Desktop Studio could not start",
-                                        L"The layout file could not be used. Open Desktop Studio to repair it; details are in runtime.log.");
-            return 2;
+            bool anyCandidate = false;
+            for (const auto &c : lifecycle::profileCandidates(layoutFile))
+                if (GetFileAttributesW(c.c_str()) != INVALID_FILE_ATTRIBUTES) { anyCandidate = true; break; }
+            if (!anyCandidate)
+            {
+                if (qmlExclusive.refresh())
+                {
+                    loaded.profile = Profile{};
+                    loaded.source = layoutFile;
+                    lifecycle::log(L"profile: no layout.json yet; starting empty profile for active QML shell");
+                }
+                else if (startup)
+                {
+                    lifecycle::log(L"startup: no layout.json yet; waiting for first Studio launch");
+                    CloseHandle(single);
+                    return 0;
+                }
+                else
+                {
+                    lifecycle::log(L"not started: no layout.json yet; launching Studio for initial setup");
+                    CloseHandle(single);
+                    const auto studio = join(binDir(), L"Studio.exe");
+                    if (GetFileAttributesW(studio.c_str()) != INVALID_FILE_ATTRIBUTES)
+                        launchExe(studio, L"--profile " + quote(layoutFile));
+                    return 0;
+                }
+            }
+            else
+            {
+                lifecycle::log(L"not started: no usable profile (" + problems + L")");
+                CloseHandle(single);
+                lifecycle::noticeBeforeExit(L"Desktop Studio could not start",
+                                            L"The layout file could not be used. Open Desktop Studio to repair it; details are in runtime.log.");
+                return 2;
+            }
         }
         if (loaded.source != layoutFile)
         {
             lifecycle::log(L"profile: started from " + filebase(loaded.source) + L" because " + problems);
             startupNotice = L"Your layout file could not be used, so the last working layout is shown. Details are in runtime.log.";
         }
-        else
+        else if (!loaded.bytes.empty())
             lifecycle::rememberLoaded(layoutFile, loaded.bytes);
         current = std::move(loaded.profile);
         if (qmlExclusive.refresh()) // a QML shell is on: start with the empty layout, not a flash of the bars
@@ -6529,7 +6559,7 @@ static int runtimeMain(HINSTANCE h)
         compositor.preferDiscrete = (current.gpuMode == "dgpu");
         syncRuntimeGpuSidecar();
         // A fallback leaves lastProfile empty-different, so a repaired layout.json is picked up.
-        lastProfile = loaded.source == layoutFile ? loaded.bytes : std::string();
+        lastProfile = (loaded.source == layoutFile && !loaded.bytes.empty()) ? loaded.bytes : std::string();
         nativeTaskbar.profile = layoutFile;
     }
     if (FAILED(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED)))

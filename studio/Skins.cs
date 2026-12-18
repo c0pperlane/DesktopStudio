@@ -12,7 +12,7 @@ namespace DesktopStudio
     internal sealed partial class Format
     {
         internal static readonly string[] SkinNames = {
-            "Midnight", "Orbit", "Inkline", "Smoke", "Newsprint", "Walnut", "Loden", "Oxblood",
+            "Midnight", "Aether", "Orbit", "Inkline", "Smoke", "Newsprint", "Walnut", "Loden", "Oxblood",
             "Cinder", "Blueprint", "Ochre", "Porcelain", "Mulberry", "Graphite", "Onyx", "Sandstone"
         };
         internal static readonly string[] Finishes = { "soft", "tonal", "outline", "glass" };

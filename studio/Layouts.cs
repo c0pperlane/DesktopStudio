@@ -61,8 +61,12 @@ namespace DesktopStudio
         }
         internal static bool OneBar(Json layout,string surface){return IsBar(surface) && S(layout,BarBackdropKey(surface),"islands")=="continuous";}
         internal static readonly string[] Groups = { "left", "center", "right" };
-        internal static readonly string[] Presets = { "Floating Islands", "Minimal Windows", "Hardware Dashboard" };
-        internal static readonly string[] PresetBlurbs = { "Bars, a dock and a few desktop cards", "A top bar beside the Windows taskbar", "A dock and live hardware readings" };
+        internal static readonly string[] Presets = { "Aether Glass", "Minimal Windows", "Hardware Dashboard" };
+        internal static readonly string[] PresetBlurbs = {
+            "Frosted top islands, floating dock, Dynamic Island and joined bento cards",
+            "A frosted top bar beside the Windows taskbar",
+            "A floating dock and joined live hardware telemetry"
+        };
         internal static readonly string[] TaskbarChoices = { "dock", "windows" };
         internal static readonly string[,] Items = {
             {"clock","Clock","Essentials"},{"date","Date","Essentials"},{"activeWindow","Active window","Essentials"},
@@ -120,11 +124,11 @@ namespace DesktopStudio
             var running=Each(layout).First(w=>S(w,"type")=="tasks");
             if(S(running,"barWidthMode")!="percent" || N(running,"barWidthPercent",0)!=100 || S(running,"barHeightMode")!="content")
                 throw new InvalidOperationException("Running apps must fill the default dock.");
-            var launcher=Each(layout).First(w=>S(w,"type")=="launcher");
-            int launcherWidth=N(launcher,"width",0),launcherHeight=N(launcher,"height",0);
+            var dockItem=Each(layout).First(w=>S(w,"surface")=="dock" && S(w,"type")!="tasks");
+            int itemWidth=N(dockItem,"width",0),itemHeight=N(dockItem,"height",0);
             TurnDockItems(layout,"bottom","left");layout["dockEdge"]="left";
             if(S(running,"barHeightMode")!="percent" || N(running,"barHeightPercent",0)!=100 || S(running,"barWidthMode")!="content" ||
-               running.ContainsKey("barWidthPercent") || N(launcher,"width",0)!=launcherHeight || N(launcher,"height",0)!=launcherWidth)
+               running.ContainsKey("barWidthPercent") || N(dockItem,"width",0)!=itemHeight || N(dockItem,"height",0)!=itemWidth)
                 throw new InvalidOperationException("A side dock must turn its items.");
             Parse(JsonText(layout));
             TurnDockItems(layout,"left","right");
@@ -146,33 +150,154 @@ namespace DesktopStudio
         internal static Json Preset(string name)
         {
             var list = new ArrayList();
-            var theme = Skin(name == Presets[2] ? "Inkline" : "Midnight");
-            if (name != Presets[1]) list.Add(Widget("activeWindow","top","left",204,36));
-            if (name == Presets[0]) list.Add(Widget("date","top","center",156,36));
-            list.Add(Widget("clock","top","right",108,36));
-            if (name != Presets[1]) {
-                var start = Widget("launcher","dock","left",96,40);
+            if (name == Presets[0]) {
+                var theme = Skin("Aether");
+                theme["backgroundOpacity"] = 74;
+                theme["backdropBlur"] = true;
+
+                // Top bar: frosted floating islands framing the top-center Dynamic Island.
+                var activeWin = Widget("activeWindow","top","left",180,36);
+                activeWin["barWidthMode"]="content";activeWin["activeText"]="app";activeWin["appIconMode"]="app";
+                list.Add(activeWin);
+
+                var topMedia = Widget("nowPlaying","top","left",220,36);
+                topMedia["barWidthMode"]="content";topMedia["mediaBarControls"]=true;topMedia["mediaProgress"]=false;
+                list.Add(topMedia);
+
+                var sysPill = Widget("combo","top","right",160,36);
+                sysPill["parts"]=new[]{"cpu","memory"};sysPill["iconPart"]=0;sysPill["iconPlacement"]="left";
+                sysPill["barWidthMode"]="content";
+                list.Add(sysPill);
+
+                var wifi = Widget("wifi","top","right",120,36);
+                wifi["barWidthMode"]="content";
+                list.Add(wifi);
+
+                var topDate = Widget("date","top","right",130,36);
+                topDate["dateFormat"]="weekday";topDate["barWidthMode"]="content";
+                list.Add(topDate);
+
+                // Bottom dock: frosted continuous floating dock replacing the Windows taskbar.
+                var start = Widget("startMenu","dock","left",44,44);
+                start["showLabel"]=false;start["barWidthMode"]="content";
                 list.Add(start);
-                var running=Widget("tasks","dock","center",360,40);
+
+                var running = Widget("tasks","dock","center",360,44);
                 running["barWidthMode"]="percent";running["barWidthPercent"]=100;running["barHeightMode"]="content";
+                running["taskButtonStyle"]="icon-label";running["taskIndicator"]="underline";
+                running["taskIconSize"]=20;running["taskButtonMaxWidth"]=168;
                 list.Add(running);
-                list.Add(Widget("volume","dock","right",100,40));
-                list.Add(Widget("notifications","dock","right",44,40));
-                if (name == Presets[0]) {
-                    list.Add(Widget("clock","desktop","left",352,152,40,88));
-                    list.Add(Widget("system","desktop","left",352,144,40,256));
-                }
-                else {
-                    list.Add(Widget("cores","desktop","left",320,176,40,88));
-                    list.Add(Widget("gpu","desktop","left",320,112,40,284));
-                    list.Add(Widget("memory","desktop","left",240,100,392,88));
-                    list.Add(Widget("network","desktop","left",240,100,392,208));
-                }
+
+                var sysArea = Widget("systemArea","dock","right",220,44);
+                sysArea["barWidthMode"]="content";
+                list.Add(sysArea);
+
+                var notif = Widget("notifications","dock","right",40,44);
+                notif["showLabel"]=false;notif["barWidthMode"]="content";
+                list.Add(notif);
+
+                // Desktop bento Cluster 1: Time + Now Playing (joined at y=224).
+                var deskClock = Widget("clock","desktop","left",352,152,36,72);
+                deskClock["style"]="digital";deskClock["clockShowDate"]=true;
+                list.Add(deskClock);
+
+                var deskMedia = Widget("nowPlaying","desktop","left",352,128,36,224);
+                deskMedia["mediaArtwork"]=true;deskMedia["mediaControls"]=true;deskMedia["mediaProgress"]=true;
+                list.Add(deskMedia);
+
+                // Desktop bento Cluster 2: System Overview + Network / Storage (joined at y=510 and x=212).
+                list.Add(Widget("system","desktop","left",352,144,36,366));
+
+                var net = Widget("network","desktop","left",176,86,36,510);
+                net["networkValue"]="both";
+                list.Add(net);
+
+                var drive = Widget("storage","desktop","left",176,86,212,510);
+                drive["storageDrive"]="system";
+                list.Add(drive);
+
+                return new Json {
+                    {"version",1},{"name",name},{"reserveEdge",true},
+                    {"hideWindowsTaskbar",true},{"matchWindowsTaskbarSize",true},
+                    {"topBarEdgeStyle","floating"},{"topBarBackdrop","islands"},
+                    {"topBarMaterialOpacity",74},{"topBarBlur",true},{"topBarRadius",16},{"topBarEdgeGap",8},{"topBarThickness",36},
+                    {"dockEdgeStyle","floating"},{"dockEdge","bottom"},{"dockBackdrop","continuous"},
+                    {"dockOpacity",76},{"dockMaterialOpacity",76},{"dockBlur",true},{"dockRadius",18},{"dockEdgeGap",8},{"dockThickness",48},
+                    {"highlightBlur",true},
+                    {"dynamicIsland", new Json {
+                        {"enabled",true},{"volume",true},{"brightness",true},{"notifications",true},
+                        {"replaceNativeOsd",true},{"expandOnHover",true},
+                        {"dashboard", new Json { {"zone","pill"},{"size","medium"} }}
+                    }},
+                    {"shellPanels", new Json {
+                        {"start", new Json {
+                            {"host","studio"},{"sections",new[]{"search","pins","recent","power"}},
+                            {"position","bottom"},{"align","center"},{"width",600},{"maxHeight",680},
+                            {"radius",18},{"spacing",16},{"columns",6},{"appGrid",false},
+                            {"showIcons",true},{"iconSize",24},{"recentCount",4},
+                            {"blur",true},{"opacity",74},{"animate",true},{"showHeader",false},{"gap",8},{"windowsKey",true}
+                        }},
+                        {"control", new Json { {"blur",true},{"opacity",74},{"radius",18},{"hotkey",true},{"fromIcons",true} }},
+                        {"tray", new Json { {"blur",true},{"opacity",74},{"radius",16} }}
+                    }},
+                    {"theme",theme},{"widgets",list}
+                };
             }
-            bool hasDock=name!=Presets[1];
-            return new Json { {"version",1},{"name",name},{"reserveEdge",false},{"topBarEdgeStyle","floating"},
-                {"hideWindowsTaskbar",hasDock},{"matchWindowsTaskbarSize",hasDock},
-                {"dockEdgeStyle","floating"},{"dockEdge","bottom"},{"theme",theme},{"widgets",list} };
+
+            if (name == Presets[1]) {
+                var theme = Skin("Smoke");
+                theme["backgroundOpacity"] = 76;
+                theme["backdropBlur"] = true;
+                var activeWin = Widget("activeWindow","top","left",204,36);
+                activeWin["barWidthMode"]="content";
+                list.Add(activeWin);
+                var topDate = Widget("date","top","center",156,36);
+                topDate["barWidthMode"]="content";
+                list.Add(topDate);
+                var topVol = Widget("volume","top","right",92,36);
+                topVol["barWidthMode"]="content";
+                list.Add(topVol);
+                list.Add(Widget("clock","top","right",108,36));
+                list.Add(Widget("clock","desktop","left",352,152,36,72));
+                return new Json {
+                    {"version",1},{"name",name},{"reserveEdge",true},
+                    {"topBarEdgeStyle","floating"},{"topBarBackdrop","continuous"},
+                    {"topBarOpacity",76},{"topBarMaterialOpacity",76},{"topBarBlur",true},{"topBarRadius",16},{"topBarEdgeGap",8},{"topBarThickness",36},
+                    {"hideWindowsTaskbar",false},{"matchWindowsTaskbarSize",false},
+                    {"dockEdgeStyle","floating"},{"dockEdge","bottom"},{"theme",theme},{"widgets",list}
+                };
+            }
+
+            var hwTheme = Skin("Inkline");
+            hwTheme["backgroundOpacity"] = 80;
+            hwTheme["backdropBlur"] = true;
+            list.Add(Widget("activeWindow","top","left",204,36));
+            list.Add(Widget("date","top","center",156,36));
+            list.Add(Widget("clock","top","right",108,36));
+            var hwStart = Widget("startMenu","dock","left",44,44);
+            hwStart["showLabel"]=false;hwStart["barWidthMode"]="content";
+            list.Add(hwStart);
+            var hwRunning = Widget("tasks","dock","center",360,44);
+            hwRunning["barWidthMode"]="percent";hwRunning["barWidthPercent"]=100;hwRunning["barHeightMode"]="content";
+            list.Add(hwRunning);
+            var hwSys = Widget("systemArea","dock","right",220,44);
+            hwSys["barWidthMode"]="content";
+            list.Add(hwSys);
+            var hwNotif = Widget("notifications","dock","right",40,44);
+            hwNotif["showLabel"]=false;hwNotif["barWidthMode"]="content";
+            list.Add(hwNotif);
+            list.Add(Widget("cores","desktop","left",320,176,36,72));
+            list.Add(Widget("gpu","desktop","left",320,116,36,248));
+            list.Add(Widget("memory","desktop","left",232,100,372,72));
+            list.Add(Widget("network","desktop","left",232,100,372,172));
+            list.Add(Widget("storage","desktop","left",232,92,372,272));
+            return new Json {
+                {"version",1},{"name",name},{"reserveEdge",true},
+                {"topBarEdgeStyle","floating"},{"topBarBlur",true},{"topBarMaterialOpacity",80},
+                {"hideWindowsTaskbar",true},{"matchWindowsTaskbarSize",true},
+                {"dockEdgeStyle","floating"},{"dockEdge","bottom"},{"dockBlur",true},{"dockMaterialOpacity",80},
+                {"theme",hwTheme},{"widgets",list}
+            };
         }
         internal static Json Parse(string source)
         {

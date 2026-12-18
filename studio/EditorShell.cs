@@ -24,11 +24,71 @@ namespace DesktopStudio
     {
         static readonly string[] ViewNames={"layout","theme","performance"};
         static readonly string[] ViewTabs={"LayoutTab","ThemeTab","PerfTab"};
-        bool firstRun,recovering,restoredWide;
+        bool firstRun,recovering,restoredWide,modeChosen,modeSwitcherOpen;
         string headerAccent="#CECECE",lastWidgetMode="layout";
+
+        internal static bool ShouldOpenSwitcherOnLaunch(bool testMode,bool autoStart,bool hasSelectArg,bool savedModeChosen)
+        {
+            return !testMode && !autoStart && !hasSelectArg && !savedModeChosen;
+        }
+
+        EditorPlacement.StudioUiState BuildUiState()
+        {
+            return new EditorPlacement.StudioUiState{
+                ModeChosen=modeChosen,
+                LastMode=mode=="qml"?"qml":"widgets",
+                LastWidgetView=lastWidgetMode,
+                LastQmlSelected=qmlSelected??""
+            };
+        }
+
+        void SaveUiState()
+        {
+            if(test)return;
+            EditorPlacement.SaveState(EditorPlacement.FileFor(path),BuildUiState());
+        }
+
+        internal void ShowModeSwitcher(bool show)
+        {
+            if(modeSwitcherOpen==show)return;
+            modeSwitcherOpen=show;
+            PaintHeader(headerAccent);
+            if(show){
+                var target=window.FindName(mode=="qml"?"SwitcherQmlBtn":"SwitcherWidgetsBtn") as Button;
+                if(target!=null)target.Focus();
+            }
+        }
+
+        internal void ChooseAppMode(string target)
+        {
+            modeSwitcherOpen=false;
+            modeChosen=true;
+            if(target=="qml"){
+                if(mode!="qml")mode="qml";
+            }else{
+                if(mode=="qml")mode=lastWidgetMode;
+            }
+            SaveUiState();
+            Refresh();
+            if(target!="qml")StartReplacementDock();
+        }
 
         void HookShell()
         {
+            if(!test){
+                var ui=EditorPlacement.ReadState(EditorPlacement.FileFor(path));
+                modeChosen=ui.ModeChosen;
+                if(!String.IsNullOrEmpty(ui.LastWidgetView) && ViewNames.Contains(ui.LastWidgetView))lastWidgetMode=ui.LastWidgetView;
+                if(!String.IsNullOrEmpty(ui.LastQmlSelected))qmlSelected=ui.LastQmlSelected;
+                if(modeChosen)mode=ui.LastMode=="qml"?"qml":lastWidgetMode;
+                modeSwitcherOpen=ShouldOpenSwitcherOnLaunch(test,autoStartLaunch,launchedWithSelect,modeChosen);
+            }
+            var modeSwitcherBtn=window.FindName("ModeSwitcherBtn") as Button;
+            if(modeSwitcherBtn!=null)modeSwitcherBtn.Click+=delegate{ShowModeSwitcher(!modeSwitcherOpen);};
+            var swWidgets=window.FindName("SwitcherWidgetsBtn") as Button;
+            if(swWidgets!=null)swWidgets.Click+=delegate{ChooseAppMode("widgets");};
+            var swQml=window.FindName("SwitcherQmlBtn") as Button;
+            if(swQml!=null)swQml.Click+=delegate{ChooseAppMode("qml");};
             var widgetsMode=window.FindName("WidgetsModeTab") as RadioButton;
             var qmlMode=window.FindName("QmlModeTab") as RadioButton;
             if(widgetsMode!=null){
@@ -60,7 +120,7 @@ namespace DesktopStudio
                 };
             }
             Get<Button>("ApplyBtn").Click+=delegate{
-                if(!Save())return;
+                if(mode!="qml" || !File.Exists(path)){if(!Save())return;}
                 StartTool("Runtime.exe","--profile "+Q(path),runtimeRunning?"Reloading the desktop with this layout.":"Starting the desktop with this layout.");
                 ExpectRuntime();
             };
@@ -91,8 +151,8 @@ namespace DesktopStudio
             bool wide;
             EditorPlacement.Restore(window,EditorPlacement.FileFor(path),out wide);
             restoredWide=wide;
-            window.Loaded+=delegate{if(restoredWide && !wideInspector)SetWideInspector(true);UpdateRuntimeState();};
-            window.Closing+=delegate{EditorPlacement.Save(window,EditorPlacement.FileFor(path),wideInspector);};
+            window.Loaded+=delegate{if(restoredWide && !wideInspector)SetWideInspector(true);UpdateRuntimeState();if(modeSwitcherOpen){var b=window.FindName(mode=="qml"?"SwitcherQmlBtn":"SwitcherWidgetsBtn") as Button;if(b!=null)b.Focus();}};
+            window.Closing+=delegate{EditorPlacement.Save(window,EditorPlacement.FileFor(path),wideInspector,BuildUiState());};
             runtimeTimer=new DispatcherTimer{Interval=TimeSpan.FromSeconds(2)};
             runtimeTimer.Tick+=delegate{RuntimeTick();};
             statusTimer=new DispatcherTimer();
@@ -122,8 +182,10 @@ namespace DesktopStudio
         internal void ShowView(string view,bool clicked)
         {
             if(view!="qml" && !ViewNames.Contains(view))return;
+            bool wasSwitcher=modeSwitcherOpen;
+            if(modeSwitcherOpen){modeSwitcherOpen=false;modeChosen=true;}
             bool changed=mode!=view;
-            if(!changed){
+            if(!changed && !wasSwitcher){
                 if(clicked && view=="layout" && selectedIds.Count>0){selected="";Refresh();}
                 else if(clicked && view=="performance")Inspect();
                 return;
@@ -131,7 +193,10 @@ namespace DesktopStudio
             CommitFocusedField();
             if(view=="layout")selected="";
             if(view!="qml")lastWidgetMode=view;
-            mode=view;Refresh();
+            if(changed && (view=="qml" || mode=="qml"))modeChosen=true;
+            mode=view;
+            if(modeChosen)SaveUiState();
+            Refresh();
             if(view=="performance")Inspect();
         }
 
@@ -139,6 +204,15 @@ namespace DesktopStudio
         {
             headerAccent=accent;
             bool inQml=mode=="qml";
+            bool switcher=modeSwitcherOpen;
+            var overlay=window.FindName("ModeSwitcherOverlay") as UIElement;
+            if(overlay!=null)Show(overlay,switcher);
+            var body=window.FindName("Body") as UIElement;
+            if(body!=null)Show(body,!switcher);
+            var modeTabs=window.FindName("ModeTabs") as FrameworkElement;
+            if(modeTabs!=null)Show(modeTabs,!switcher);
+            var actions=window.FindName("HeaderActions") as FrameworkElement;
+            if(actions!=null)Show(actions,!switcher);
             foreach(string modeTab in new[]{"WidgetsModeTab","QmlModeTab"}){
                 var rb=window.FindName(modeTab) as RadioButton;
                 if(rb==null)continue;
@@ -154,20 +228,30 @@ namespace DesktopStudio
                 rb.FontWeight=active?FontWeights.SemiBold:FontWeights.Normal;
             }
             var viewTabs=window.FindName("ViewTabs") as FrameworkElement;
-            if(viewTabs!=null)Show(viewTabs,!inQml);
+            if(viewTabs!=null)Show(viewTabs,!switcher && !inQml);
             for(int i=0;i<ViewTabs.Length;i++){
                 var toggle=window.FindName(ViewTabs[i]) as ToggleButton;
                 if(toggle!=null)toggle.IsChecked=!inQml && mode==ViewNames[i];
             }
-            foreach(string widgetBtn in new[]{"UndoBtn","RedoBtn","LiveEditBtn","AddonBtn","ApplyBtn"}){
+            foreach(string widgetBtn in new[]{"UndoBtn","RedoBtn","LiveEditBtn","AddonBtn"}){
                 var el=window.FindName(widgetBtn) as UIElement;
                 if(el!=null)Show(el,!inQml);
             }
             var caption=window.FindName("ViewCaption") as TextBlock;
             if(caption!=null)caption.Text=mode=="theme"?"Appearance":mode=="performance"?"Performance":"Layout";
+            if(switcher){
+                var activeQml=QmlActiveShells().FirstOrDefault();
+                var wBadge=window.FindName("SwitcherWidgetsBadgeText") as TextBlock;
+                var qBadge=window.FindName("SwitcherQmlBadgeText") as TextBlock;
+                if(wBadge!=null)wBadge.Text=activeQml!=null?"Paused · QML active":runtimeRunning?"Active · Running":"Preset · "+Format.S(layout,"name");
+                if(qBadge!=null)qBadge.Text=activeQml!=null?"Active · "+activeQml.Name:"Quickshell & Hyprland";
+                var hint=window.FindName("SwitcherHintText") as TextBlock;
+                if(hint!=null)hint.Text=modeChosen?"Your choice is remembered when you reopen Desktop Studio · Press Esc to go back":
+                    "Your choice is remembered when you reopen Desktop Studio · Switch anytime from the top bar";
+            }
             PaintUndoRedo();
             PaintRuntimeState();
-            Get<Border>("WelcomeBanner").Visibility=!inQml && WelcomeNeeded?Visibility.Visible:Visibility.Collapsed;
+            Get<Border>("WelcomeBanner").Visibility=!switcher && !inQml && WelcomeNeeded?Visibility.Visible:Visibility.Collapsed;
             PaintWidgetActions();
             ApplyShellLayout();
         }
@@ -288,12 +372,12 @@ namespace DesktopStudio
                 Get<Border>("PlacedCard").Visibility=Visibility.Collapsed;
             }
             // Narrow windows keep every action in the header by dropping words, not buttons.
-            Show(Get<TextBlock>("AppTitle"),width>=(inQml?1040:1360)*k);
-            Show(Get<TextBlock>("AddonText"),width>=1500*k);
-            if(window.FindName("LiveEditText") is TextBlock)Show(Get<TextBlock>("LiveEditText"),width>=1580*k);
-            Show(Get<TextBlock>("RuntimeText"),width>=(inQml?1080:1430)*k);
-            Show(Get<TextBlock>("ViewCaption"),width>=1100*k);
-            if(window.FindName("QmlViewCaption") is TextBlock)Show(Get<TextBlock>("QmlViewCaption"),width>=1100*k);
+            Show(Get<TextBlock>("AppTitle"),modeSwitcherOpen || width>=(inQml?980:1040)*k);
+            Show(Get<TextBlock>("AddonText"),width>=1420*k);
+            if(window.FindName("LiveEditText") is TextBlock)Show(Get<TextBlock>("LiveEditText"),width>=1500*k);
+            Show(Get<TextBlock>("RuntimeText"),width>=(inQml?1040:1120)*k);
+            Show(Get<TextBlock>("ViewCaption"),width>=1060*k);
+            if(window.FindName("QmlViewCaption") is TextBlock)Show(Get<TextBlock>("QmlViewCaption"),width>=1060*k);
         }
         internal static double PanelDetailHeight(double height,double detail)
         {
@@ -390,7 +474,7 @@ namespace DesktopStudio
             new[]{"Ctrl+S","Save now (every edit is saved automatically)"},
             new[]{"Ctrl+F","Search settings in every view"},
             new[]{"Ctrl+Shift+F","Find a widget in the library"},
-            new[]{"Ctrl+1  Ctrl+2  Ctrl+3","Windows Widgets: Layout, Appearance, Performance"},
+            new[]{"Ctrl+1  Ctrl+2  Ctrl+3","Windows Ricing: Layout, Appearance, Performance"},
             new[]{"Ctrl+4","Switch to QML Dotfiles mode"},
             new[]{"Ctrl+PgDn  Ctrl+PgUp","Next or previous page / subsection"},
             new[]{"Ctrl+A","Select every widget on the preview"},
@@ -416,6 +500,14 @@ namespace DesktopStudio
                 return false;
             }
             if(key==Key.F1 && plain){ShowHelp(true);return true;}
+            if(modeSwitcherOpen){
+                if(key==Key.Escape && plain && modeChosen){ShowModeSwitcher(false);return true;}
+                if((key==Key.Left || key==Key.Right) && plain){
+                    var target=window.FindName(key==Key.Left?"SwitcherWidgetsBtn":"SwitcherQmlBtn") as Button;
+                    if(target!=null){target.Focus();return true;}
+                }
+                return false;
+            }
             if(key==Key.F11 && plain){OpenLiveEditor();return true;}
             bool typing=focused is TextBoxBase;
             if(key==Key.Z && ctrl && !typing){Undo();return true;}
@@ -633,6 +725,7 @@ namespace DesktopStudio
         // ---------------------------------------------------------------- Status line
         string IdleStatus(bool running)
         {
+            if(mode=="qml")return running?"QML Dotfiles mode · desktop runtime running.":"QML Dotfiles mode · start desktop or preview a shell.";
             return running?"All changes saved and live on the desktop.":"All changes saved.";
         }
 
@@ -689,6 +782,7 @@ namespace DesktopStudio
             var widget=Format.Each(layout).FirstOrDefault(w=>Format.S(w,"id")==id);
             if(widget==null){NoteError("Could not find that widget in this layout. It may have been removed.");return false;}
             ShowHelp(false);
+            modeSwitcherOpen=false;modeChosen=true;lastWidgetMode="layout";
             var displays=Get<ComboBox>("Displays");
             int display=DisplayOf(widget);
             if(display>=0 && display<displays.Items.Count && displays.SelectedIndex!=display){
@@ -941,7 +1035,53 @@ namespace DesktopStudio
             try{return Convert.ToDouble(v,System.Globalization.CultureInfo.InvariantCulture);}catch(Exception){return Double.NaN;}
         }
 
-        internal static void Save(Window window,string file,bool wide)
+        internal sealed class StudioUiState
+        {
+            internal bool ModeChosen;
+            internal string LastMode="widgets",LastWidgetView="layout",LastQmlSelected="";
+        }
+
+        internal static StudioUiState ReadState(string file)
+        {
+            var state=new StudioUiState();
+            try{
+                if(!File.Exists(file))return state;
+                var saved=new JavaScriptSerializer().DeserializeObject(File.ReadAllText(file)) as Json;
+                if(saved==null)return state;
+                state.ModeChosen=saved.ContainsKey("modeChosen") && saved["modeChosen"] is bool && (bool)saved["modeChosen"];
+                string lm=Format.S(saved,"lastMode");
+                if(lm=="qml" || lm=="widgets")state.LastMode=lm;
+                string lv=Format.S(saved,"lastWidgetView");
+                if(lv=="layout" || lv=="theme" || lv=="performance")state.LastWidgetView=lv;
+                state.LastQmlSelected=Format.S(saved,"lastQmlSelected");
+            }catch(Exception){}
+            return state;
+        }
+
+        internal static void SaveState(string file,StudioUiState state)
+        {
+            if(state==null)return;
+            try{
+                Json data=null;
+                if(File.Exists(file))try{data=new JavaScriptSerializer().DeserializeObject(File.ReadAllText(file)) as Json;}catch(Exception){}
+                if(data==null)data=new Json();
+                ApplyState(data,state);
+                Directory.CreateDirectory(Path.GetDirectoryName(file));
+                File.WriteAllText(file,new JavaScriptSerializer().Serialize(data),new System.Text.UTF8Encoding(false));
+            }catch(Exception){}
+        }
+
+        static void ApplyState(Json data,StudioUiState state)
+        {
+            if(data==null || state==null)return;
+            data["modeChosen"]=state.ModeChosen;
+            data["lastMode"]=state.LastMode=="qml"?"qml":"widgets";
+            data["lastWidgetView"]=state.LastWidgetView=="theme"||state.LastWidgetView=="performance"?state.LastWidgetView:"layout";
+            if(!String.IsNullOrEmpty(state.LastQmlSelected))data["lastQmlSelected"]=state.LastQmlSelected;
+            else data.Remove("lastQmlSelected");
+        }
+
+        internal static void Save(Window window,string file,bool wide,StudioUiState state=null)
         {
             try{
                 Rect r=Rect.Empty;
@@ -961,8 +1101,10 @@ namespace DesktopStudio
                     r=new Rect(dip.Left*sx,dip.Top*sy,dip.Width*sx,dip.Height*sy);
                 }
                 if(r.IsEmpty || r.Width<=0 || Double.IsInfinity(r.Width))return;
+                var preserved=state??ReadState(file);
                 var data=new Json{{"left",Math.Round(r.Left)},{"top",Math.Round(r.Top)},{"width",Math.Round(r.Width)},{"height",Math.Round(r.Height)},
                     {"units","px"},{"maximized",window.WindowState==WindowState.Maximized},{"wideInspector",wide}};
+                ApplyState(data,preserved);
                 Directory.CreateDirectory(Path.GetDirectoryName(file));
                 File.WriteAllText(file,new JavaScriptSerializer().Serialize(data),new System.Text.UTF8Encoding(false));
             }catch(Exception){/* Losing the window size is not worth an error at exit. */}

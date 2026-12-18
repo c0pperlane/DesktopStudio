@@ -16,15 +16,17 @@ function assert(cond, msg) {
 
 assert(fs.existsSync(studioExe), `Missing ${studioExe}`);
 
-// 1. Verify top-level mode toggler ("Windows Widgets" vs "QML Dotfiles") in Studio.xaml
+// 1. Verify top-level mode toggler ("Windows Ricing" vs "QML Dotfiles") & full-window ModeSwitcherOverlay in Studio.xaml
 const studioXaml = fs.readFileSync(path.join(root, "studio", "Studio.xaml"), "utf8");
-assert(studioXaml.includes("Windows Widgets"), "Studio.xaml missing 'Windows Widgets' top-level mode toggle");
+assert(studioXaml.includes("Windows Ricing"), "Studio.xaml missing 'Windows Ricing' top-level mode toggle");
 assert(studioXaml.includes("QML Dotfiles"), "Studio.xaml missing 'QML Dotfiles' top-level mode toggle");
 assert(studioXaml.includes("WidgetsModeTab") && studioXaml.includes("QmlModeTab"), "Studio.xaml missing WidgetsModeTab / QmlModeTab controls");
+assert(studioXaml.includes("ModeSwitcherOverlay") && studioXaml.includes("SwitcherWidgetsBtn") && studioXaml.includes("SwitcherQmlBtn"),
+  "Studio.xaml missing full-window ModeSwitcherOverlay controls");
 
-// 2. Verify Windows Widgets LayoutPages no longer crams "qml" into Layout sub-tabs
+// 2. Verify Windows Ricing LayoutPages no longer crams "qml" into Layout sub-tabs
 const navCs = fs.readFileSync(path.join(root, "studio", "EditorNavigation.cs"), "utf8");
-assert(!navCs.includes('"snapping","startup","qml"'), "EditorNavigation.cs still crams qml into Windows Widgets LayoutPages");
+assert(!navCs.includes('"snapping","startup","qml"'), "EditorNavigation.cs still crams qml into Windows Ricing LayoutPages");
 
 // 3. Verify single-active dotfile selector (no per-dotfile Enabled checkboxes) & clear subsections
 const qmlPageCs = fs.readFileSync(path.join(root, "studio", "QmlShellsPage.cs"), "utf8");
@@ -34,16 +36,24 @@ assert(qmlShellsCs.includes("SetActive("), "QmlShells.cs missing single-active S
 assert(qmlPageCs.includes("Imported") && qmlPageCs.includes("Custom"), "QmlShellsPage.cs missing Imported vs Custom categorization");
 assert(qmlPageCs.includes("Tiling") && qmlPageCs.includes("Lock"), "QmlShellsPage.cs missing Tiling / Lock subsections");
 
-// 4. Run Studio.exe --self-test (includes mode toggler, single-active selector, subsections, accessibility & WCAG checks)
+// 4. Run Studio.exe --self-test (includes mode toggler, mode switcher, single-active selector, subsections, accessibility & WCAG checks)
 execFileSync(studioExe, ["--self-test"], {
   encoding: "utf8",
   timeout: 180000,
   stdio: ["ignore", "pipe", "pipe"]
 });
 
-// 5. Render QML Dotfiles mode to verify headless visual layout renders cleanly without exceptions
+// 5. Render Mode Switcher & QML Dotfiles mode to verify headless visual layout renders cleanly without exceptions
 const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "ds-gate-studio-ui-"));
 try {
+  const swPng = path.join(tmpDir, "mode-switcher.png");
+  execFileSync(studioExe, ["--render", swPng, "--render-view", "switcher"], {
+    encoding: "utf8",
+    timeout: 60000,
+    stdio: ["ignore", "pipe", "pipe"]
+  });
+  assert(fs.existsSync(swPng) && fs.statSync(swPng).size > 5000, "Rendered mode switcher screenshot is missing or too small");
+
   const png = path.join(tmpDir, "qml-dotfiles.png");
   execFileSync(studioExe, ["--render", png, "--render-page", "qml"], {
     encoding: "utf8",

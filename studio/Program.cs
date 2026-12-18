@@ -34,8 +34,10 @@ namespace DesktopStudio
                 double textScale;
                 if(render!=null)TextScale.Override(Double.TryParse(Arg(args,"--text-scale"),System.Globalization.NumberStyles.Float,System.Globalization.CultureInfo.InvariantCulture,out textScale)?textScale:1);
                 else CrashLog.Install("studio");
+                bool autoStart=args.Contains("--startup");
+                string selectArg=SelectArgument(args);
                 if(render==null) {
-                    tray=StudioTray.Start(profile,args.Contains("--close-editor"),SelectArgument(args));
+                    tray=StudioTray.Start(profile,args.Contains("--close-editor"),selectArg);
                     if(tray==null) return 0;
                     StudioTray.AdoptForeignRuntime(profile);
                 }
@@ -44,14 +46,15 @@ namespace DesktopStudio
                 var window = LoadWindow();
                 if(render==null)EditorChrome.Attach(window);
                 window.Topmost = true;
-                var editor=new Editor(window,profile,render!=null,tray==null ? (Action<int>)null : tray.SetInspectorDemand);
+                var editor=new Editor(window,profile,render!=null,tray==null ? (Action<int>)null : tray.SetInspectorDemand,autoStart,selectArg!=null);
                 if(render!=null) {
                     editor.LoadExportInventory();
-                    // --render-view appearance|performance picks a view; --render-help shows the F1 sheet.
+                    // --render-view appearance|performance|switcher picks a view; --render-help shows the F1 sheet.
                     string view=Arg(args,"--render-view");
                     // --render-view liveedit draws the full-screen live editor (LiveEditorTests.cs).
                     if(view=="liveedit")return editor.RenderLiveEditor(render,args);
-                    if(view=="appearance" || view=="performance")
+                    if(view=="switcher")editor.ShowModeSwitcher(true);
+                    else if(view=="appearance" || view=="performance")
                         ((System.Windows.Controls.Primitives.ButtonBase)window.FindName(view=="appearance"?"ThemeTab":"PerfTab")).RaiseEvent(new RoutedEventArgs(System.Windows.Controls.Primitives.ButtonBase.ClickEvent));
                     if(args.Contains("--render-help"))editor.ShowHelp(true);
                     // --render-page <page> picks an Appearance page, e.g. wallpaper or panels.
@@ -87,7 +90,7 @@ namespace DesktopStudio
                 editor.ExitRequested=tray.ExitDesktopStudio;
                 // --select <widgetId> ("Edit in Desktop Studio" on a desktop widget); later requests arrive through the tray.
                 tray.SelectRequested=id=>editor.SelectFromCommandLine(id);
-                if(SelectArgument(args)!=null)editor.SelectFromCommandLine(SelectArgument(args));
+                if(selectArg!=null)editor.SelectFromCommandLine(selectArg);
                 app.Run(window);
                 GC.KeepAlive(editor);
                 return 0;

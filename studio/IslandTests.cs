@@ -13,8 +13,9 @@ namespace DesktopStudio
         {
             string saved=Format.JsonText(layout),oldMode=mode;
             var oldHistory=history.ToArray();
+            double oldCenter=islandCenterOffset,oldTop=islandTopOffset;
             try{
-                layout.Remove("dynamicIsland");mode="theme";Refresh();
+                layout.Remove("dynamicIsland");layout.Remove("topBarEdgeGap");layout.Remove("topBarThickness");mode="theme";Refresh();
                 if(IslandPreferences.Enabled(layout) || layout.ContainsKey("dynamicIsland") ||
                    !IslandPreferences.Flag(layout,"volume") || !IslandPreferences.Flag(layout,"brightness") ||
                    IslandPreferences.Flag(layout,"notifications"))
@@ -69,6 +70,7 @@ namespace DesktopStudio
                     throw new Exception("The island moved a secondary monitor’s top bar.");
                 displays.SelectedIndex=0;
             }finally{
+                islandCenterOffset=oldCenter;islandTopOffset=oldTop;
                 layout=Format.Parse(saved);history.Clear();history.AddRange(oldHistory);
                 islandSample=1;mode=oldMode;Save();Refresh();
             }

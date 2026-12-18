@@ -17,6 +17,9 @@ namespace DesktopStudio
             var savedHistory=history.ToArray();
             try{
                 layout=Format.Preset(Format.Presets[0]);
+                foreach(string k in new[]{"topBarMaterialOpacity","dockMaterialOpacity","topBarBlur","dockBlur"})layout.Remove(k);
+                layout["topBarBackdrop"]="islands";layout["dockBackdrop"]="islands";
+                Format.Theme(layout)["backgroundOpacity"]=100;Format.Theme(layout)["backdropBlur"]=false;
                 layout["topBarOpacity"]=38; // On an old island layout this value belonged to a dormant shared face.
                 var top=Format.Each(layout).First(w=>Format.S(w,"surface")=="top");
                 string id=Format.S(top,"id");
@@ -58,6 +61,7 @@ namespace DesktopStudio
             var profile=Format.Preset(Format.Presets[0]);
             var item=Format.Each(profile).First();
             var theme=Format.Theme(profile);
+            theme.Remove("backgroundOpacity");theme.Remove("backdropBlur");
             var legacy=Format.EffectiveTheme(profile,item);
             if(!Object.Equals(legacy.ContainsKey("backgroundOpacity")?legacy["backgroundOpacity"]:null,100) ||
                !Object.Equals(legacy.ContainsKey("backdropBlur")?legacy["backdropBlur"]:null,false))

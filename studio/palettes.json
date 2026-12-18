@@ -4,6 +4,10 @@
     "border": "#454545", "accent": "#CECECE", "accent2": "#989898", "finish": "soft", "radius": 22,
     "previousColors": ["#14151A", "#1C1D24", "#F4F2F7", "#B6B3C1", "#383942", "#B9ACE9", "#98CBBE"]
   },
+  "Aether": {
+    "background": "#12161E", "panel": "#1A202C", "text": "#F3F6FA", "muted": "#B0BCCC",
+    "border": "#465368", "accent": "#8CC5FF", "accent2": "#C2A8FF", "finish": "glass", "radius": 18
+  },
   "Orbit": {
     "background": "#1B191C", "panel": "#28242A", "text": "#F3F0F2", "muted": "#BCB5BD",
     "border": "#4B444D", "accent": "#B29AB8", "accent2": "#A59CA7", "finish": "tonal", "radius": 30,

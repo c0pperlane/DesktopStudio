@@ -71,10 +71,10 @@ namespace DesktopStudio
                     }
                     Expect(Get<Border>("LibraryCard").Visibility==(i==0?Visibility.Visible:Visibility.Collapsed),"the widget library belongs to the Layout view only");
                 }
-                // Top-level mode switcher ("Windows Widgets" vs "QML Dotfiles") and Ctrl+4 shortcut.
+                // Top-level mode switcher ("Windows Ricing" vs "QML Dotfiles") and Ctrl+4 shortcut.
                 var widgetsModeTab=(RadioButton)window.FindName("WidgetsModeTab");
                 var qmlModeTab=(RadioButton)window.FindName("QmlModeTab");
-                Expect(widgetsModeTab!=null && qmlModeTab!=null && widgetsModeTab.IsChecked==true && qmlModeTab.IsChecked==false,"Windows Widgets mode starts active");
+                Expect(widgetsModeTab!=null && qmlModeTab!=null && widgetsModeTab.IsChecked==true && qmlModeTab.IsChecked==false,"Windows Ricing mode starts active");
                 Expect(Shortcut(Key.D4,ModifierKeys.Control,null) && mode=="qml" && qmlModeTab.IsChecked==true && widgetsModeTab.IsChecked==false,"Ctrl+4 switches to QML Dotfiles mode");
                 Expect(Get<Border>("QmlSelectorCard").Visibility==Visibility.Visible && Get<Grid>("QmlCenter").Visibility==Visibility.Visible &&
                     Get<Grid>("Center").Visibility==Visibility.Collapsed && Get<Border>("ViewTabs").Visibility==Visibility.Collapsed,"QML Dotfiles mode shows its dedicated workspace and hides widget views");
@@ -213,6 +213,7 @@ namespace DesktopStudio
                 TestMultiMonitorIsland();
                 TestAllDisplaysWidgetAssignment();
                 TestQmlMultiMonitorTemplate();
+                TestModeSwitcher();
 
                 // 150% Windows text: the side panels widen and still leave the preview its room at 1190.
                 var scaled=PlanColumns(1158,778,true,false,false,16/9.0,1.5);
@@ -507,6 +508,7 @@ namespace DesktopStudio
         void TestMultiMonitorIsland()
         {
             var probe=Format.Preset(Format.Presets[0]);
+            probe.Remove("dynamicIsland");
             Expect(IslandPreferences.Monitor(probe)=="primary","default island monitor must be primary");
             IslandPreferences.SetMonitor(probe,"primary");
             Expect(!probe.ContainsKey("dynamicIsland"),"setting primary default must not materialize dynamicIsland");
@@ -613,6 +615,60 @@ namespace DesktopStudio
             }finally{
                 QmlShells.RootOverride=keepRoot;
                 try{if(Directory.Exists(tempRoot))Directory.Delete(tempRoot,true);}catch(Exception){}
+            }
+        }
+
+        void TestModeSwitcher()
+        {
+            Expect(ShouldOpenSwitcherOnLaunch(false,false,false,false),"first manual launch must open mode switcher");
+            Expect(!ShouldOpenSwitcherOnLaunch(false,true,false,false),"auto-start must skip mode switcher");
+            Expect(!ShouldOpenSwitcherOnLaunch(false,false,true,false),"--select launch must skip mode switcher");
+            Expect(!ShouldOpenSwitcherOnLaunch(false,false,false,true),"subsequent manual launches must restore saved mode instead of switcher");
+
+            string stateFile=Path.Combine(Path.GetDirectoryName(path),"test-ui-state.json");
+            try{
+                File.WriteAllText(stateFile,"{\"left\":120,\"top\":90,\"width\":1280,\"height\":800,\"units\":\"px\",\"maximized\":false,\"wideInspector\":true}");
+                EditorPlacement.SaveState(stateFile,new EditorPlacement.StudioUiState{
+                    ModeChosen=true,LastMode="qml",LastWidgetView="theme",LastQmlSelected="caelestia"
+                });
+                var restored=EditorPlacement.ReadState(stateFile);
+                Expect(restored.ModeChosen && restored.LastMode=="qml" && restored.LastWidgetView=="theme" && restored.LastQmlSelected=="caelestia",
+                    "StudioUiState must round-trip through studio-window.json");
+                bool max,wide;Rect work;double sx,sy;
+                var savedJson=new System.Web.Script.Serialization.JavaScriptSerializer().DeserializeObject(File.ReadAllText(stateFile)) as Json;
+                var bounds=EditorPlacement.ResolveSavedBounds(savedJson,EditorPlacement.WorkAreas(),1,1,out max,out wide,out work,out sx,out sy);
+                Expect(wide && !max && bounds.Width>0,"SaveState must preserve existing window placement keys");
+            }finally{
+                try{if(File.Exists(stateFile))File.Delete(stateFile);}catch(Exception){}
+            }
+
+            string oldMode=mode;bool oldChosen=modeChosen,oldOpen=modeSwitcherOpen;
+            try{
+                mode="layout";modeChosen=false;modeSwitcherOpen=false;Refresh();
+                ShowModeSwitcher(true);
+                var overlay=window.FindName("ModeSwitcherOverlay") as Grid;
+                var swWidgets=window.FindName("SwitcherWidgetsBtn") as Button;
+                var swQml=window.FindName("SwitcherQmlBtn") as Button;
+                var swBtn=window.FindName("ModeSwitcherBtn") as Button;
+                Expect(overlay!=null && overlay.Visibility==Visibility.Visible && Get<Grid>("Body").Visibility==Visibility.Collapsed,
+                    "ShowModeSwitcher(true) must display full-window switcher and hide workspace body");
+
+                swQml.RaiseEvent(new RoutedEventArgs(ButtonBase.ClickEvent));
+                Expect(!modeSwitcherOpen && modeChosen && mode=="qml" && overlay.Visibility==Visibility.Collapsed &&
+                    Get<Grid>("Body").Visibility==Visibility.Visible && Get<Button>("ApplyBtn").Visibility==Visibility.Visible,
+                    "Selecting QML Dotfiles from switcher must enter QML mode and keep ApplyBtn visible");
+
+                swBtn.RaiseEvent(new RoutedEventArgs(ButtonBase.ClickEvent));
+                Expect(modeSwitcherOpen && overlay.Visibility==Visibility.Visible,"Clicking top-left brand button must reopen mode switcher");
+                Expect(Shortcut(Key.Escape,ModifierKeys.None,null) && !modeSwitcherOpen && mode=="qml",
+                    "Esc in reopened switcher must return to previous mode");
+
+                ShowModeSwitcher(true);
+                swWidgets.RaiseEvent(new RoutedEventArgs(ButtonBase.ClickEvent));
+                Expect(!modeSwitcherOpen && modeChosen && mode=="layout" && overlay.Visibility==Visibility.Collapsed,
+                    "Selecting Windows Ricing from switcher must enter Windows Ricing layout mode");
+            }finally{
+                modeSwitcherOpen=oldOpen;modeChosen=oldChosen;mode=oldMode;Refresh();
             }
         }
     }

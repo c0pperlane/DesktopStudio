@@ -37,6 +37,9 @@ namespace DesktopStudio
             string before=Format.JsonText(layout);
             var oldHistory=history.ToArray();
             try{
+                layout=Format.Parse(before);
+                foreach(string k in new[]{"dockBackdrop","topBarBackdrop","dockRadius","topBarRadius","dockMaterialOpacity","topBarMaterialOpacity","dockBlur","topBarBlur"})layout.Remove(k);
+                layout["theme"]=Format.Skin("Midnight");
                 var values=Format.Widgets(layout);
                 values.Clear();
                 var launch=Format.Widget("launcher","dock","left",92,38);

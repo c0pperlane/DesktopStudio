@@ -63,7 +63,7 @@ namespace DesktopStudio
             qmlSelected=current==null?null:current.Id;
 
             var titleText=window.FindName("QmlTitleText") as TextBlock;
-            if(titleText!=null)titleText.Text=current!=null?current.Name:"Quickshell & Hyprland Dotfiles";
+            if(titleText!=null)titleText.Text=current!=null?current.Name:"QML Dotfiles";
 
             var badge=window.FindName("QmlActiveModeBadge") as Border;
             var badgeText=window.FindName("QmlActiveModeText") as TextBlock;
@@ -77,7 +77,7 @@ namespace DesktopStudio
                         badgeText.Foreground=Brush("#DFF6DC");
                     }
                 }else{
-                    badgeText.Text="Windows Widgets active (QML off)";
+                    badgeText.Text="Windows Ricing active (QML off)";
                     if(!SystemParameters.HighContrast){
                         badge.Background=Brush("#1F1F1F");
                         badge.BorderBrush=Brush("#3E3E3E");
@@ -150,9 +150,9 @@ namespace DesktopStudio
                 Stroke=Brush(widgetsActive?"#6CCB5F":"#888888"),StrokeThickness=1.5};
             var text=new StackPanel();
             var top=new DockPanel();
-            var name=Text("Windows Widgets (QML off)",12.5,widgetsActive);
+            var name=Text("Windows Ricing (QML off)",12.5,widgetsActive);
             top.Children.Add(name);
-            var sub=Text(widgetsActive?"Active · Native bars, dock & widgets":"Click to pause QML and return to widgets",11,false);
+            var sub=Text(widgetsActive?"Active · Native bars, dock & widgets":"Click to pause QML and return to Windows Ricing",11,false);
             sub.TextWrapping=TextWrapping.Wrap;sub.TextTrimming=TextTrimming.None;
             if(!contrast)sub.Foreground=Brush("#BDBDBD");
             text.Children.Add(top);text.Children.Add(sub);
@@ -164,13 +164,13 @@ namespace DesktopStudio
             string fill=widgetsActive?Palette.TintHex("#252525",accent,.18):"#1A1A1A";
             var btn=new Button{Content=row,HorizontalAlignment=HorizontalAlignment.Stretch,HorizontalContentAlignment=HorizontalAlignment.Left,
                 Padding=new Thickness(10,7,10,7),Margin=new Thickness(0,2,0,4),
-                ToolTip="Deactivate any running QML dotfile and use Desktop Studio's Windows Widgets"};
+                ToolTip="Deactivate any running QML dotfile and use Desktop Studio's Windows Ricing"};
             if(!contrast){
                 btn.Background=Brush(fill);
                 btn.BorderThickness=new Thickness(widgetsActive?1.5:1);
                 btn.BorderBrush=Brush(widgetsActive?ReadableAccent(accent,fill,Wcag.NonText):"#2E2E2E");
             }
-            AutomationProperties.SetName(btn,"Windows Widgets (QML off), "+(widgetsActive?"Active":"Inactive"));
+            AutomationProperties.SetName(btn,"Windows Ricing (QML off), "+(widgetsActive?"Active":"Inactive"));
             AutomationProperties.SetItemStatus(btn,widgetsActive?"Active":"Inactive");
             btn.Click+=delegate{QmlDeactivateAll();};
             return btn;
@@ -224,7 +224,7 @@ namespace DesktopStudio
                 VerticalAlignment=VerticalAlignment.Center,
                 Margin=new Thickness(6,0,0,0),
                 Padding=new Thickness(9,5,9,5),
-                ToolTip=shell.Enabled?"Turn off "+shell.Name+" and return to Windows Widgets":"Activate "+shell.Name+" (deactivates any other QML dotfile)"
+                ToolTip=shell.Enabled?"Turn off "+shell.Name+" and return to Windows Ricing":"Activate "+shell.Name+" (deactivates any other QML dotfile)"
             };
             if(!contrast){
                 string actFill=shell.Enabled?"#233824":"#262626";
@@ -257,7 +257,7 @@ namespace DesktopStudio
             var stack=new StackPanel();
             var h=Text("Run Quickshell & Hyprland dotfiles natively on Windows",17,true);
             h.TextWrapping=TextWrapping.Wrap;h.TextTrimming=TextTrimming.None;
-            var p=Text("Import a dotfiles archive or folder (such as end-4 / illogical-impulse, Caelestia, or your own .config/quickshell + .config/hypr setup), or create a custom QML shell from a starter template. Only one dotfile is active at a time, cleanly separated from Windows Widgets.",12.5,false);
+            var p=Text("Import a dotfiles archive or folder (such as end-4 / illogical-impulse, Caelestia, or your own .config/quickshell + .config/hypr setup), or create a custom QML shell from a starter template. Only one dotfile is active at a time, cleanly separated from Windows Ricing.",12.5,false);
             p.Foreground=Brush("#C5C5C5");p.TextWrapping=TextWrapping.Wrap;p.TextTrimming=TextTrimming.None;p.Margin=new Thickness(0,6,0,14);
             var actions=new WrapPanel();
             var zipBtn=new Button{Content="Import zip…",FontWeight=FontWeights.SemiBold,Margin=new Thickness(0,0,8,6),Padding=new Thickness(14,8,14,8)};
@@ -272,6 +272,28 @@ namespace DesktopStudio
             tplBtn.Click+=delegate{QmlNewCustomDialog();};
             actions.Children.Add(zipBtn);actions.Children.Add(folderBtn);actions.Children.Add(tplBtn);
             stack.Children.Add(h);stack.Children.Add(p);stack.Children.Add(actions);
+            var samples=QmlShells.BundledSamples();
+            if(samples.Count>0){
+                var sub=Text("Or try a built-in starter shell",12.5,true);
+                sub.Margin=new Thickness(0,10,0,6);
+                if(!SystemParameters.HighContrast)sub.Foreground=Brush("#DADADA");
+                stack.Children.Add(sub);
+                var sampleRow=new WrapPanel();
+                foreach(var s in samples){
+                    string folder=s.Item1,display=s.Item2;
+                    var sb=new Button{Content="Try "+display,Margin=new Thickness(0,0,8,6),Padding=new Thickness(12,6,12,6)};
+                    AutomationProperties.SetName(sb,"Try "+display);
+                    sb.Click+=delegate{
+                        try{
+                            var imported=QmlShells.ImportBundledSample(folder,display);
+                            QmlShown(imported,"Created "+imported.Name+" starter shell. Click Activate to run it.");
+                            QmlRecheck(imported);
+                        }catch(Exception e){NoteError("Could not import "+display+". "+e.GetBaseException().Message);}
+                    };
+                    sampleRow.Children.Add(sb);
+                }
+                stack.Children.Add(sampleRow);
+            }
             card.Child=stack;
             return card;
         }
@@ -307,9 +329,9 @@ namespace DesktopStudio
 
             // Primary actions
             var primaryRow=new WrapPanel{Margin=new Thickness(0,0,0,6)};
-            string primaryLabel=current.Enabled?"Deactivate · Use Windows Widgets":"Activate "+current.Name;
+            string primaryLabel=current.Enabled?"Deactivate · Use Windows Ricing":"Activate "+current.Name;
             var primaryBtn=new Button{Content=primaryLabel,FontWeight=FontWeights.SemiBold,Margin=new Thickness(0,0,8,6),Padding=new Thickness(14,8,14,8),
-                ToolTip=current.Enabled?"Turns off "+current.Name+" and restores Windows Widgets":"Makes "+current.Name+" the single active QML dotfile"};
+                ToolTip=current.Enabled?"Turns off "+current.Name+" and restores Windows Ricing":"Makes "+current.Name+" the single active QML dotfile"};
             if(!contrast){
                 if(current.Enabled){primaryBtn.Background=Brush("#2E2E2E");primaryBtn.Foreground=Brush("#F2F2F2");primaryBtn.BorderBrush=Brush("#585858");}
                 else{primaryBtn.Background=Brush(accent);primaryBtn.Foreground=Brush(Wcag.Ink(accent));primaryBtn.BorderThickness=new Thickness(0);}
@@ -599,8 +621,8 @@ namespace DesktopStudio
                 }
 
                 Section("Active dotfile selector");
-                Explain(active!=null?"Currently active: "+active.Name+" ("+active.Category+"). Activating another dotfile switches cleanly.":"Currently active: Windows Widgets (all QML dotfiles are off).");
-                if(active!=null)QmlButton("Switch to Windows Widgets","Turns off "+active.Name+" so native Windows Widgets resume.",QmlDeactivateAll);
+                Explain(active!=null?"Currently active: "+active.Name+" ("+active.Category+"). Activating another dotfile switches cleanly.":"Currently active: Windows Ricing (all QML dotfiles are off).");
+                if(active!=null)QmlButton("Switch to Windows Ricing","Turns off "+active.Name+" so native Windows Ricing resumes.",QmlDeactivateAll);
 
                 var status=QmlShells.ReadStatus(current);
                 Section(current.Name+" ("+current.Category+")");
@@ -612,7 +634,7 @@ namespace DesktopStudio
                 });
                 Explain(QmlSourceText(current));
                 QmlButton(current.Enabled?"Turn off "+current.Name:"Set "+current.Name+" as active dotfile",
-                    current.Enabled?"Deactivates "+current.Name+" and restores Windows Widgets.":"Activates "+current.Name+" and turns off any other QML dotfile.",
+                    current.Enabled?"Deactivates "+current.Name+" and restores Windows Ricing.":"Activates "+current.Name+" and turns off any other QML dotfile.",
                     ()=>QmlSetActive(current,!current.Enabled));
 
                 if(current.HasEnd4Families){
@@ -812,10 +834,17 @@ namespace DesktopStudio
                     if(!QmlTrust(shell)){Note(shell.Name+" stays off.");Refresh();return;}
                     QmlShells.SetActive(shell);
                     qmlSelected=shell.Id;
-                    Note(shell.Name+" is now the active QML dotfile. Other QML shells are off.");
+                    SaveUiState();
+                    if(!test && !runtimeRunning){
+                        if(!File.Exists(path))Save();
+                        StartTool("Runtime.exe","--profile "+Q(path),"Activated and starting "+shell.Name+"\u2026");
+                        ExpectRuntime();
+                    }else{
+                        Note(shell.Name+" is now the active QML dotfile. Other QML shells are off.");
+                    }
                 }else{
                     QmlShells.SetEnabled(shell,false);
-                    Note(shell.Name+" is off. Windows Widgets are active.");
+                    Note(shell.Name+" is off. Windows Ricing is active.");
                 }
             }catch(Exception e){NoteError("Could not change "+shell.Name+". "+e.GetBaseException().Message);}
             Refresh();
@@ -826,7 +855,7 @@ namespace DesktopStudio
             try{
                 var active=QmlShells.ActiveShell();
                 QmlShells.SetActive(null);
-                Note(active!=null?"Turned off "+active.Name+". Windows Widgets are active.":"Windows Widgets are active (all QML dotfiles are off).");
+                Note(active!=null?"Turned off "+active.Name+". Windows Ricing is active.":"Windows Ricing is active (all QML dotfiles are off).");
             }catch(Exception e){NoteError("Could not turn off QML dotfiles. "+e.GetBaseException().Message);}
             Refresh();
         }

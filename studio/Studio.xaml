@@ -155,6 +155,47 @@
      </Border></Popup>
    </Grid><ControlTemplate.Triggers><Trigger Property="IsKeyboardFocusWithin" Value="True"><Setter TargetName="focus" Property="Visibility" Value="Visible"/></Trigger></ControlTemplate.Triggers>
   </ControlTemplate></Setter.Value></Setter></Style>
+  <Style TargetType="ListBox">
+   <Setter Property="Foreground" Value="#F2F2F2"/><Setter Property="Background" Value="#181818"/><Setter Property="BorderBrush" Value="#4A4A4A"/>
+   <Setter Property="BorderThickness" Value="{DynamicResource ControlBorderWidth}"/><Setter Property="Padding" Value="4"/>
+   <Setter Property="ScrollViewer.HorizontalScrollBarVisibility" Value="Disabled"/>
+   <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="ListBox">
+    <Border x:Name="lb" Background="{TemplateBinding Background}" BorderBrush="{TemplateBinding BorderBrush}" BorderThickness="{TemplateBinding BorderThickness}" CornerRadius="10" Padding="{TemplateBinding Padding}">
+     <ScrollViewer Focusable="False"><ItemsPresenter/></ScrollViewer>
+    </Border>
+    <ControlTemplate.Triggers><Trigger Property="IsKeyboardFocusWithin" Value="True"><Setter TargetName="lb" Property="BorderBrush" Value="#DADADA"/><Setter TargetName="lb" Property="BorderThickness" Value="{DynamicResource FocusBorderWidth}"/></Trigger></ControlTemplate.Triggers>
+   </ControlTemplate></Setter.Value></Setter>
+  </Style>
+  <Style TargetType="ListBoxItem">
+   <Setter Property="Foreground" Value="#F2F2F2"/><Setter Property="Background" Value="Transparent"/><Setter Property="Padding" Value="10,7"/><Setter Property="Margin" Value="0,1"/>
+   <Setter Property="FocusVisualStyle" Value="{x:Null}"/>
+   <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="ListBoxItem">
+    <Grid><Border x:Name="lbi" Background="{TemplateBinding Background}" CornerRadius="7" Padding="{TemplateBinding Padding}">
+     <ContentPresenter VerticalAlignment="Center"/></Border>
+     <Border x:Name="marker" Width="3" HorizontalAlignment="Left" Margin="2,6" CornerRadius="1.5" Background="#DEDEDE" Visibility="Hidden"/></Grid>
+    <ControlTemplate.Triggers>
+     <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="lbi" Property="Background" Value="#2D2D2D"/></Trigger>
+     <Trigger Property="IsSelected" Value="True"><Setter TargetName="lbi" Property="Background" Value="#383838"/><Setter TargetName="marker" Property="Visibility" Value="Visible"/></Trigger>
+     <Trigger Property="IsKeyboardFocused" Value="True"><Setter TargetName="lbi" Property="BorderBrush" Value="#DEDEDE"/><Setter TargetName="lbi" Property="BorderThickness" Value="{DynamicResource FocusBorderWidth}"/></Trigger>
+     <Trigger Property="IsEnabled" Value="False"><Setter Property="Foreground" Value="#9A9A9A"/></Trigger>
+    </ControlTemplate.Triggers>
+   </ControlTemplate></Setter.Value></Setter>
+  </Style>
+  <Style x:Key="ModeHeroButton" TargetType="Button">
+   <Setter Property="Foreground" Value="#F2F2F2"/><Setter Property="Background" Value="#171A21"/><Setter Property="BorderBrush" Value="#333946"/>
+   <Setter Property="BorderThickness" Value="1.5"/><Setter Property="Padding" Value="28,24"/><Setter Property="FocusVisualStyle" Value="{x:Null}"/>
+   <Setter Property="HorizontalContentAlignment" Value="Stretch"/><Setter Property="VerticalContentAlignment" Value="Stretch"/><Setter Property="Cursor" Value="Hand"/>
+   <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="Button"><Grid>
+    <Border x:Name="surface" CornerRadius="24" Background="{TemplateBinding Background}" BorderBrush="{TemplateBinding BorderBrush}" BorderThickness="{TemplateBinding BorderThickness}"/>
+    <Border x:Name="light" CornerRadius="24" Background="White" Opacity="0" IsHitTestVisible="False"/>
+    <Border x:Name="focus" CornerRadius="26" Margin="-2" BorderBrush="#F2F2F2" BorderThickness="{DynamicResource FocusBorderWidth}" Visibility="Hidden" IsHitTestVisible="False"/>
+    <ContentPresenter Margin="{TemplateBinding Padding}" HorizontalAlignment="{TemplateBinding HorizontalContentAlignment}" VerticalAlignment="{TemplateBinding VerticalContentAlignment}"/>
+    </Grid><ControlTemplate.Triggers>
+     <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="light" Property="Opacity" Value=".05"/><Setter TargetName="surface" Property="BorderBrush" Value="#5C677D"/></Trigger>
+     <Trigger Property="IsPressed" Value="True"><Setter TargetName="light" Property="Opacity" Value=".10"/></Trigger>
+     <Trigger Property="IsKeyboardFocused" Value="True"><Setter TargetName="focus" Property="Visibility" Value="Visible"/></Trigger>
+    </ControlTemplate.Triggers></ControlTemplate></Setter.Value></Setter>
+  </Style>
   <Style TargetType="CheckBox"><Setter Property="Foreground" Value="#F2F2F2"/><Setter Property="Margin" Value="0,10,0,3"/><Setter Property="VerticalContentAlignment" Value="Center"/>
    <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="CheckBox"><DockPanel>
     <Border Name="box" DockPanel.Dock="Left" CornerRadius="5" Width="{DynamicResource CheckSize}" Height="{DynamicResource CheckSize}" BorderBrush="#787878" BorderThickness="{DynamicResource ControlBorderWidth}" Background="#242424" Margin="0,0,8,0"><Path Name="check" Data="M 1.5,5 L 4.5,8 10.5,1.5" Width="12" Height="10" Stroke="#151515" StrokeThickness="{DynamicResource FocusPenWidth}" StrokeLineJoin="Round" StrokeStartLineCap="Round" StrokeEndLineCap="Round" HorizontalAlignment="Center" VerticalAlignment="Center" Visibility="Hidden"/></Border><ContentPresenter VerticalAlignment="Center"><ContentPresenter.Resources><Style TargetType="TextBlock"><Setter Property="TextWrapping" Value="Wrap"/></Style></ContentPresenter.Resources></ContentPresenter>
@@ -166,15 +207,17 @@
   <!-- One header row: brand, top-level mode switcher, views, actions and the window caption buttons. Empty space drags the window. -->
   <Grid Name="Header">
    <Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition Width="Auto"/><ColumnDefinition Width="Auto"/><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
-   <StackPanel Name="Brand" Orientation="Horizontal" VerticalAlignment="Center" Margin="0,0,14,0">
-    <Border Width="30" Height="30" CornerRadius="10" Background="#DEDEDE"><Grid Width="17" Height="17">
-     <Viewbox><Path Data="M 2,4 Q 2,2 4,2 L 16,2 Q 18,2 18,4 L 18,7 2,7 Z M 2,10 L 7.5,10 7.5,18 4,18 Q 2,18 2,16 Z M 10.5,10 L 18,10 18,16 Q 18,18 16,18 L 10.5,18 Z" Fill="#242424"/></Viewbox>
-    </Grid></Border>
-    <TextBlock Name="AppTitle" Margin="10,0,0,0" Text="Desktop Studio" FontSize="16" FontWeight="SemiBold"/>
-   </StackPanel>
+   <Button Name="ModeSwitcherBtn" Grid.Column="0" Background="Transparent" BorderThickness="0" Padding="6,4" Margin="-6,0,10,0" VerticalAlignment="Center" Cursor="Hand" WindowChrome.IsHitTestVisibleInChrome="True" ToolTip="Choose mode: Windows Ricing or QML Dotfiles" AutomationProperties.Name="Switch desktop mode">
+    <StackPanel Name="Brand" Orientation="Horizontal" VerticalAlignment="Center">
+     <Border Width="30" Height="30" CornerRadius="10" Background="#DEDEDE"><Grid Width="17" Height="17">
+      <Viewbox><Path Data="M 2,4 Q 2,2 4,2 L 16,2 Q 18,2 18,4 L 18,7 2,7 Z M 2,10 L 7.5,10 7.5,18 4,18 Q 2,18 2,16 Z M 10.5,10 L 18,10 18,16 Q 18,18 16,18 L 10.5,18 Z" Fill="#242424"/></Viewbox>
+     </Grid></Border>
+     <TextBlock Name="AppTitle" Margin="10,0,0,0" Text="Desktop Studio" FontSize="16" FontWeight="SemiBold"/>
+    </StackPanel>
+   </Button>
    <Border Grid.Column="1" Name="ModeTabs" VerticalAlignment="Center" CornerRadius="14" Background="#1A1A1A" BorderBrush="#343434" BorderThickness="1" Padding="3" Margin="0,0,10,0" WindowChrome.IsHitTestVisibleInChrome="True">
     <StackPanel Orientation="Horizontal" KeyboardNavigation.DirectionalNavigation="Cycle" KeyboardNavigation.TabNavigation="Once" AutomationProperties.Name="Desktop mode">
-     <RadioButton Name="WidgetsModeTab" Content="Windows Widgets" Style="{StaticResource ModeTab}" ToolTip="Windows Widgets mode: desktop bars, dock, panels and widgets" AutomationProperties.Name="Windows Widgets"/>
+     <RadioButton Name="WidgetsModeTab" Content="Windows Ricing" Style="{StaticResource ModeTab}" ToolTip="Windows Ricing mode: desktop bars, dock, panels and widgets" AutomationProperties.Name="Windows Ricing"/>
      <RadioButton Name="QmlModeTab" Content="QML Dotfiles" Style="{StaticResource ModeTab}" ToolTip="QML Dotfiles mode: Quickshell &amp; Hyprland dotfiles, custom QML shells, tiling and lock screen (Ctrl+4)" AutomationProperties.Name="QML Dotfiles" AutomationProperties.AcceleratorKey="Ctrl+4"/>
     </StackPanel>
    </Border>
@@ -227,7 +270,7 @@
     <DockPanel>
      <StackPanel DockPanel.Dock="Top" Margin="15,16,15,8">
       <TextBlock Text="Dotfile selector" FontWeight="SemiBold" FontSize="16"/>
-      <TextBlock Text="Only one QML dotfile or Windows Widgets can be active at a time." FontSize="11.5" Foreground="#B5B5B5" Margin="0,4,0,0" TextWrapping="Wrap" TextTrimming="None"/>
+      <TextBlock Text="Only one QML dotfile or Windows Ricing can be active at a time." FontSize="11.5" Foreground="#B5B5B5" Margin="0,4,0,0" TextWrapping="Wrap" TextTrimming="None"/>
      </StackPanel>
      <Border DockPanel.Dock="Bottom" BorderBrush="#2D2D2D" BorderThickness="0,1,0,0" Padding="12,10,12,12">
       <StackPanel>
@@ -243,7 +286,7 @@
     <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="*"/></Grid.RowDefinitions>
     <DockPanel Margin="2,0,0,10" LastChildFill="True">
      <Border Name="QmlActiveModeBadge" DockPanel.Dock="Right" CornerRadius="10" Background="#1F1F1F" BorderBrush="#3B3B3B" BorderThickness="1" Padding="10,4" VerticalAlignment="Center">
-      <TextBlock Name="QmlActiveModeText" Text="Windows Widgets active" FontSize="12" Foreground="#D2D2D2"/>
+      <TextBlock Name="QmlActiveModeText" Text="Windows Ricing active" FontSize="12" Foreground="#D2D2D2"/>
      </Border>
      <DockPanel VerticalAlignment="Center">
       <TextBlock Name="QmlViewCaption" DockPanel.Dock="Left" Text="QML Dotfiles" Foreground="{StaticResource dim}" FontSize="13" Margin="0,3,10,0"/>
@@ -252,7 +295,7 @@
     </DockPanel>
     <ScrollViewer Grid.Row="1" VerticalScrollBarVisibility="Auto"><StackPanel Name="QmlOverviewHost" Margin="0,0,4,6"/></ScrollViewer>
    </Grid>
-   <Grid Grid.Column="1" Name="Center" Margin="16,0"><Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="*"/><RowDefinition x:Name="DetailRow" Height="175"/></Grid.RowDefinitions>
+   <Grid Grid.Column="1" Name="Center" Margin="16,0"><Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition Height="*"/><RowDefinition x:Name="DetailRow" Height="175"/></Grid.RowDefinitions>
     <DockPanel Margin="2,0,0,10" LastChildFill="True">
      <ComboBox DockPanel.Dock="Right" Name="Displays" MinWidth="150" VerticalAlignment="Center" ToolTip="Preview display" AutomationProperties.Name="Preview display"/>
      <DockPanel VerticalAlignment="Center">
@@ -260,24 +303,26 @@
       <TextBlock Name="LayoutName" FontWeight="SemiBold" FontSize="21" Margin="0,0,12,0" AutomationProperties.Name="Profile name" ToolTip="{Binding Text, RelativeSource={RelativeSource Self}}"/>
      </DockPanel>
     </DockPanel>
-    <Grid Grid.Row="1">
+    <!-- First run: the dock replaces the Windows taskbar only after the person chooses it, docked cleanly above the preview. -->
+    <Border Grid.Row="1" Name="WelcomeBanner" Visibility="Collapsed" Margin="0,0,0,10" CornerRadius="16" Background="#1D222C" BorderBrush="#3E4B61" BorderThickness="1" Padding="14,10" AutomationProperties.Name="Welcome to Desktop Studio">
+     <DockPanel LastChildFill="True">
+      <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center" Margin="12,0,0,0">
+       <Button Name="WelcomeDockBtn" Content="Use custom dock" FontWeight="SemiBold" Padding="12,6" Margin="0,0,6,0" Background="#8CC5FF" Foreground="#11161F" BorderThickness="0" AutomationProperties.Name="Use the dock instead of the Windows taskbar"/>
+       <Button Name="WelcomeTaskbarBtn" Content="Keep Windows taskbar" Padding="12,6" AutomationProperties.Name="Keep the Windows taskbar"/>
+      </StackPanel>
+      <StackPanel VerticalAlignment="Center">
+       <TextBlock Text="Replace the Windows taskbar with the custom dock?" FontSize="13.5" FontWeight="SemiBold"/>
+       <TextBlock Name="WelcomeText" Margin="0,2,0,0" TextWrapping="Wrap" TextTrimming="None" FontSize="12" Foreground="#B8C2D0"
+        Text="This preset includes a floating dock. You can switch later under Layout settings, Taskbar."/>
+      </StackPanel>
+     </DockPanel>
+    </Border>
+    <Grid Grid.Row="2">
      <Border Name="PreviewWell" Background="{DynamicResource EditorWellFill}" CornerRadius="22" BorderThickness="1" BorderBrush="#353535" Padding="10">
       <Grid Name="CanvasSpace" ClipToBounds="True"><local:PreviewCanvas xmlns:local="clr-namespace:DesktopStudio;assembly=Studio" Name="PreviewCanvas" Background="#242424" ClipToBounds="True" HorizontalAlignment="Center" VerticalAlignment="Center" Focusable="True" AllowDrop="True" AutomationProperties.Name="Monitor layout canvas"/></Grid>
      </Border>
-     <!-- First run: the dock replaces the Windows taskbar only after the person chooses it. -->
-     <Border Name="WelcomeBanner" Visibility="Collapsed" VerticalAlignment="Top" Margin="18,18,18,0" MaxWidth="640" CornerRadius="16" Background="#262626" BorderBrush="#4A4A4A" BorderThickness="1" Padding="18,14,18,14" AutomationProperties.Name="Welcome to Desktop Studio">
-      <StackPanel>
-       <TextBlock Text="Welcome to Desktop Studio" FontSize="16" FontWeight="SemiBold"/>
-       <TextBlock Name="WelcomeText" Margin="0,6,0,0" TextWrapping="Wrap" TextTrimming="None" Foreground="#D0D0D0"
-        Text="This layout includes a dock that can replace the Windows taskbar. Choose whether the dock takes over, or keep the Windows taskbar and use the dock next to it. You can change this later under Layout settings, Taskbar."/>
-       <WrapPanel Margin="0,12,0,0">
-        <Button Name="WelcomeDockBtn" Content="Use the dock instead of the taskbar" FontWeight="SemiBold" Margin="0,0,8,6" AutomationProperties.Name="Use the dock instead of the Windows taskbar"/>
-        <Button Name="WelcomeTaskbarBtn" Content="Keep the Windows taskbar" Margin="0,0,8,6" AutomationProperties.Name="Keep the Windows taskbar"/>
-       </WrapPanel>
-      </StackPanel>
-     </Border>
     </Grid>
-    <Grid Grid.Row="2" Name="DetailRowGrid" Margin="0,12,0,0"><Grid.ColumnDefinitions><ColumnDefinition Width="1.08*"/><ColumnDefinition Width="10"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+    <Grid Grid.Row="3" Name="DetailRowGrid" Margin="0,12,0,0"><Grid.ColumnDefinitions><ColumnDefinition Width="1.08*"/><ColumnDefinition Width="10"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
      <Border Name="DetailCard" CornerRadius="18" BorderBrush="#353535" BorderThickness="1" Background="{DynamicResource EditorDetailFill}" Padding="12,9,12,11">
       <Grid ClipToBounds="True"><Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="*"/></Grid.RowDefinitions>
        <TextBlock Name="DetailTitle" Text="Widget preview" FontSize="12" FontWeight="SemiBold" Foreground="#CDCDCD" Margin="2,0,0,7"/>
@@ -323,6 +368,70 @@
    <TextBlock Name="StatusGlyph" Text="&#xE73E;" FontFamily="Segoe MDL2 Assets" FontSize="11" Foreground="#9A9A9A" Margin="0,1,7,0"/>
    <TextBlock Name="Status" Text="Ready" Foreground="#BABABA" FontSize="12" AutomationProperties.Name="Status" AutomationProperties.LiveSetting="Polite" ToolTip="{Binding Text, RelativeSource={RelativeSource Self}}"/>
   </DockPanel>
+  <!-- Full-window Mode Switcher: covers the workspace below the title bar on first manual open or when reopened from the header. -->
+  <Grid Name="ModeSwitcherOverlay" Grid.Row="1" Grid.RowSpan="2" Margin="-16,0" Visibility="Collapsed" Background="#111111" KeyboardNavigation.TabNavigation="Cycle" AutomationProperties.Name="Choose Desktop Studio mode">
+   <Grid.RowDefinitions><RowDefinition Height="*"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
+   <Grid Grid.Row="0" Margin="24,10,24,14">
+    <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="16"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+    <Button Name="SwitcherWidgetsBtn" Grid.Column="0" Style="{StaticResource ModeHeroButton}" Background="#151923" BorderBrush="#324158" AutomationProperties.Name="Windows Ricing" AutomationProperties.HelpText="Native Windows top bar, floating dock, desktop widgets, Dynamic Island, and themes">
+     <DockPanel LastChildFill="True">
+      <DockPanel DockPanel.Dock="Top" LastChildFill="False">
+       <Border DockPanel.Dock="Left" Width="52" Height="52" CornerRadius="16" Background="#1D2B3D" BorderBrush="#446790" BorderThickness="1">
+        <TextBlock Text="&#xE7F4;" FontFamily="Segoe MDL2 Assets" FontSize="22" Foreground="#8CC5FF" HorizontalAlignment="Center" VerticalAlignment="Center"/>
+       </Border>
+       <Border Name="SwitcherWidgetsBadge" DockPanel.Dock="Right" VerticalAlignment="Top" CornerRadius="10" Background="#1D2735" BorderBrush="#394B63" BorderThickness="1" Padding="11,5">
+        <TextBlock Name="SwitcherWidgetsBadgeText" Text="Native Windows" FontSize="12" FontWeight="SemiBold" Foreground="#CFE4FF"/>
+       </Border>
+      </DockPanel>
+      <Border DockPanel.Dock="Bottom" CornerRadius="14" Background="#1D2939" BorderBrush="#416187" BorderThickness="1" Padding="16,12" Margin="0,18,0,0">
+       <DockPanel>
+        <TextBlock DockPanel.Dock="Right" Text="&#xE72A;" FontFamily="Segoe MDL2 Assets" FontSize="14" Foreground="#8CC5FF" VerticalAlignment="Center"/>
+        <TextBlock Text="Open Windows Ricing" FontSize="15" FontWeight="SemiBold" Foreground="#F3F6FA"/>
+       </DockPanel>
+      </Border>
+      <StackPanel VerticalAlignment="Center" Margin="0,16,0,0">
+       <TextBlock Text="Windows Ricing" FontSize="28" FontWeight="SemiBold" Foreground="#F3F6FA"/>
+       <TextBlock Text="Style Windows with frosted top bars, a floating dock, Dynamic Island, joined bento widgets, and live themes." TextWrapping="Wrap" TextTrimming="None" FontSize="14" Foreground="#B4C0D2" Margin="0,10,0,18" LineHeight="21"/>
+       <WrapPanel>
+        <Border CornerRadius="9" Background="#1E2532" BorderBrush="#334056" BorderThickness="1" Padding="10,5" Margin="0,0,8,8"><TextBlock Text="Top Bar &amp; Dock" FontSize="12" Foreground="#DAE3F0"/></Border>
+        <Border CornerRadius="9" Background="#1E2532" BorderBrush="#334056" BorderThickness="1" Padding="10,5" Margin="0,0,8,8"><TextBlock Text="Bento Widgets" FontSize="12" Foreground="#DAE3F0"/></Border>
+        <Border CornerRadius="9" Background="#1E2532" BorderBrush="#334056" BorderThickness="1" Padding="10,5" Margin="0,0,8,8"><TextBlock Text="Dynamic Island" FontSize="12" Foreground="#DAE3F0"/></Border>
+        <Border CornerRadius="9" Background="#1E2532" BorderBrush="#334056" BorderThickness="1" Padding="10,5" Margin="0,0,8,8"><TextBlock Text="Live Edit (F11)" FontSize="12" Foreground="#DAE3F0"/></Border>
+       </WrapPanel>
+      </StackPanel>
+     </DockPanel>
+    </Button>
+    <Button Name="SwitcherQmlBtn" Grid.Column="2" Style="{StaticResource ModeHeroButton}" Background="#191722" BorderBrush="#3B3554" AutomationProperties.Name="QML Dotfiles" AutomationProperties.HelpText="Run Quickshell and Hyprland dotfiles natively on Windows with tiling, keybinds, and lock screen">
+     <DockPanel LastChildFill="True">
+      <DockPanel DockPanel.Dock="Top" LastChildFill="False">
+       <Border DockPanel.Dock="Left" Width="52" Height="52" CornerRadius="16" Background="#27223B" BorderBrush="#5B4D8A" BorderThickness="1">
+        <TextBlock Text="&#xE943;" FontFamily="Segoe MDL2 Assets" FontSize="22" Foreground="#C2A8FF" HorizontalAlignment="Center" VerticalAlignment="Center"/>
+       </Border>
+       <Border Name="SwitcherQmlBadge" DockPanel.Dock="Right" VerticalAlignment="Top" CornerRadius="10" Background="#242034" BorderBrush="#49406B" BorderThickness="1" Padding="11,5">
+        <TextBlock Name="SwitcherQmlBadgeText" Text="Quickshell &amp; Hyprland" FontSize="12" FontWeight="SemiBold" Foreground="#E2D6FF"/>
+       </Border>
+      </DockPanel>
+      <Border DockPanel.Dock="Bottom" CornerRadius="14" Background="#252038" BorderBrush="#54487F" BorderThickness="1" Padding="16,12" Margin="0,18,0,0">
+       <DockPanel>
+        <TextBlock DockPanel.Dock="Right" Text="&#xE72A;" FontFamily="Segoe MDL2 Assets" FontSize="14" Foreground="#C2A8FF" VerticalAlignment="Center"/>
+        <TextBlock Text="Open QML Dotfiles" FontSize="15" FontWeight="SemiBold" Foreground="#F4F2FA"/>
+       </DockPanel>
+      </Border>
+      <StackPanel VerticalAlignment="Center" Margin="0,16,0,0">
+       <TextBlock Text="QML Dotfiles" FontSize="28" FontWeight="SemiBold" Foreground="#F4F2FA"/>
+       <TextBlock Text="Import and run Quickshell &amp; Hyprland dotfiles natively on Windows with tiling, shaders, keybinds, and lock screen." TextWrapping="Wrap" TextTrimming="None" FontSize="14" Foreground="#C2BBD4" Margin="0,10,0,18" LineHeight="21"/>
+       <WrapPanel>
+        <Border CornerRadius="9" Background="#231F31" BorderBrush="#3E3758" BorderThickness="1" Padding="10,5" Margin="0,0,8,8"><TextBlock Text="Quickshell" FontSize="12" Foreground="#E2DCF2"/></Border>
+        <Border CornerRadius="9" Background="#231F31" BorderBrush="#3E3758" BorderThickness="1" Padding="10,5" Margin="0,0,8,8"><TextBlock Text="Hyprland Tiling" FontSize="12" Foreground="#E2DCF2"/></Border>
+        <Border CornerRadius="9" Background="#231F31" BorderBrush="#3E3758" BorderThickness="1" Padding="10,5" Margin="0,0,8,8"><TextBlock Text="Caelestia &amp; end-4" FontSize="12" Foreground="#E2DCF2"/></Border>
+        <Border CornerRadius="9" Background="#231F31" BorderBrush="#3E3758" BorderThickness="1" Padding="10,5" Margin="0,0,8,8"><TextBlock Text="Custom QML" FontSize="12" Foreground="#E2DCF2"/></Border>
+       </WrapPanel>
+      </StackPanel>
+     </DockPanel>
+    </Button>
+   </Grid>
+   <TextBlock Name="SwitcherHintText" Grid.Row="1" HorizontalAlignment="Center" Margin="24,0,24,18" FontSize="12" Foreground="#A8A8A8" Text="Your choice is remembered when you reopen Desktop Studio · Switch anytime from the top bar"/>
+  </Grid>
   <!-- F1: shortcuts and version information above everything else. -->
   <Grid Name="HelpOverlay" Grid.RowSpan="3" Margin="-16,0" Visibility="Collapsed" Background="#B0000000">
    <Border Name="HelpCard" HorizontalAlignment="Center" VerticalAlignment="Center" Width="560" MaxWidth="560" Margin="24" CornerRadius="20" Background="#202020" BorderBrush="#454545" BorderThickness="1" Padding="24,20" AutomationProperties.Name="Keyboard shortcuts and about">

@@ -325,7 +325,12 @@ namespace DesktopStudio
             while(history.Count>before)Undo();
             AssertDrag(File.ReadAllText(path)==original,"undo restores both sizing controls and dimensions");
 
+            var savedBarProps=new[]{"dockEdgeGap","dockThickness","dockBackdrop","dockRadius","topBarEdgeGap","topBarThickness","topBarRadius"}
+                .Where(k=>layout.ContainsKey(k)).ToDictionary(k=>k,k=>layout[k]);
+            foreach(string k in savedBarProps.Keys)layout.Remove(k);
+            try{
             var item=new System.Collections.Generic.Dictionary<string,object>(Choice);
+            item["height"]=40;item.Remove("taskIconSize");item.Remove("taskButtonMaxWidth");
             item.Remove("barWidthMode");item.Remove("barHeightMode");
             Func<string,double,double,Rect> rect=(edge,w,h)=>BarPlacements(new[]{item},edge,w,h,1.0).Single().Value;
             AssertDrag(rect("bottom",1200,800).Size==new Size(360,40),"legacy widget still uses fixed DIP sizes");
@@ -351,6 +356,9 @@ namespace DesktopStudio
             item["barWidthMode"]="content";item["barHeightMode"]="content";
             var joined=BarPlacements(new[]{item},"bottom",1200,800,1,"melt").Single().Value;
             AssertDrag(joined.Width==3*BarPreviewSizing.AppWidth+18 && joined.Height==36,"content body retains space for Melt shoulders");
+            }finally{
+                foreach(var pair in savedBarProps)layout[pair.Key]=pair.Value;
+            }
             var invalid=Format.Parse(original);
             var bad=Format.Each(invalid).First(w=>Format.S(w,"type")=="tasks");
             foreach(object value in new object[]{0,101,2.5,"30",null}){
@@ -361,50 +369,62 @@ namespace DesktopStudio
         }
         void TestScreenEdges()
         {
-            string original=File.ReadAllText(path);
-            int before=history.Count;
-            var legacy=Format.Parse(Format.JsonText(layout));
-            legacy.Remove("dockEdge");legacy.Remove("dockEdgeStyle");legacy.Remove("topBarEdgeStyle");
-            legacy=Format.Parse(Format.JsonText(legacy));
-            AssertDrag(Format.Edge(legacy,"dock")=="bottom" && Format.EdgeStyle(legacy,"top")=="floating","missing edge options retain the floating layout");
-            Get<System.Windows.Controls.Primitives.ButtonBase>("ThemeTab").RaiseEvent(new RoutedEventArgs(System.Windows.Controls.Button.ClickEvent));
-            // Appearance settings now live on pages; search the whole sidebar.
-            Action<string> press=label=>MergedElements(Side).OfType<Button>().First(b=>System.Windows.Automation.AutomationProperties.GetName(b)==label)
-                .RaiseEvent(new RoutedEventArgs(System.Windows.Controls.Button.ClickEvent));
-            press("Top bar shape, Melt");press("Custom dock shape, Flush");
-            MergedElements(Side).OfType<ComboBox>().First(c=>System.Windows.Automation.AutomationProperties.GetName(c)=="Dock position").SelectedIndex=2;
-            var saved=Format.Parse(File.ReadAllText(path));
-            AssertDrag(Format.Edge(saved,"dock")=="right" && Format.EdgeStyle(saved,"dock")=="flush" &&
-                Format.EdgeStyle(saved,"top")=="melt","appearance controls persist independent shapes and position");
-            var canvas=Get<Canvas>("PreviewCanvas");
-            var rightArea=BarCanvasArea("right","flush");
-            var dock=Format.Each(layout).First(w=>Format.S(w,"surface")=="dock" && Format.S(w,"group")=="left");
-            var at=bounds[Format.S(dock,"id")];
-            AssertDrag(Math.Abs(at.Right-rightArea.Right)<.001 && at.Top>rightArea.Top,"right dock uses the edge below the top bar");
-            var item=Format.Each(layout).First(w=>Format.S(w,"surface")=="desktop" && Format.S(w,"type")=="clock");
-            string id=Format.S(item,"id");
-            var rect=bounds[id];
-            var from=new Point(rect.Left+rect.Width/2,rect.Top+rect.Height/2);
-            var middle=Format.Each(layout).First(w=>Format.S(w,"surface")=="dock" && Format.S(w,"group")=="center");
-            var mid=bounds[Format.S(middle,"id")];
-            var end=new Point(mid.Left+mid.Width*.18,mid.Top+mid.Height*.3);
-            AssertDrag(StartPreviewDrag(from),"select desktop on side dock layout");
-            UpdatePreviewDrag(end);
-            AssertDrag(drag.Surface=="dock" && drag.Group=="center" && Math.Abs(drag.Proposed.Right-rightArea.Right)<.001 &&
-                drag.Target.Width<drag.Target.Height,"live sidebar insertion and vertical group target");
-            var proposed=drag.Proposed;
-            FinishPreviewDrag(end);
-            AssertDrag(bounds[id]==proposed && Format.S(Choice,"group")=="center","commit matches the side dock preview");
-            Undo();Undo();Undo();Undo();
-            AssertDrag(before==history.Count && File.ReadAllText(path)==original,"undo restores shape, position, and drag");
-            foreach(string edge in new[]{"top","bottom","left","right"}){
-                bool vertical=Format.Vertical(edge);
-                Func<double,double,Point> point=(u,v)=>edge=="top"?new Point(u,v):edge=="bottom"?new Point(u,40-v):
-                    edge=="left"?new Point(v,u):new Point(40-v,u);
-                var melt=EdgeShape.Contour(edge,"melt",vertical?40:140,vertical?140:40,20,0,true);
-                var flush=EdgeShape.Contour(edge,"flush",vertical?40:140,vertical?140:40,20,0);
-                AssertDrag(melt.FillContains(point(8,1))&&!melt.FillContains(point(5,8))&&flush.FillContains(point(5,8))&&
-                    melt.FillContains(point(70,39)),"curved melt shoulder, flush side, and free edge on "+edge);
+            var originalLayout=layout;
+            var keptHistory=history.ToArray();
+            try{
+                layout=Format.Parse(Format.JsonText(layout));
+                foreach(string k in new[]{"dockBackdrop","topBarBackdrop","dockThickness","topBarThickness","dockEdgeGap","topBarEdgeGap","dockRadius","topBarRadius","dockOpacity","topBarOpacity","dockMaterialOpacity","topBarMaterialOpacity","dockBlur","topBarBlur"})layout.Remove(k);
+                foreach(var w in Format.Each(layout))if(Format.S(w,"surface")=="dock"){w["barWidthMode"]="content";w["barHeightMode"]="content";}
+                var tasksItem=Format.Each(layout).FirstOrDefault(w=>Format.S(w,"surface")=="dock" && Format.S(w,"type")=="tasks");
+                if(tasksItem!=null)Format.FillBarLength(tasksItem,layout);
+                Save();Refresh();
+                string original=File.ReadAllText(path);
+                int before=history.Count;
+                var legacy=Format.Parse(Format.JsonText(layout));
+                legacy.Remove("dockEdge");legacy.Remove("dockEdgeStyle");legacy.Remove("topBarEdgeStyle");
+                legacy=Format.Parse(Format.JsonText(legacy));
+                AssertDrag(Format.Edge(legacy,"dock")=="bottom" && Format.EdgeStyle(legacy,"top")=="floating","missing edge options retain the floating layout");
+                Get<System.Windows.Controls.Primitives.ButtonBase>("ThemeTab").RaiseEvent(new RoutedEventArgs(System.Windows.Controls.Button.ClickEvent));
+                // Appearance settings now live on pages; search the whole sidebar.
+                Action<string> press=label=>MergedElements(Side).OfType<Button>().First(b=>System.Windows.Automation.AutomationProperties.GetName(b)==label)
+                    .RaiseEvent(new RoutedEventArgs(System.Windows.Controls.Button.ClickEvent));
+                press("Top bar shape, Melt");press("Custom dock shape, Flush");
+                MergedElements(Side).OfType<ComboBox>().First(c=>System.Windows.Automation.AutomationProperties.GetName(c)=="Dock position").SelectedIndex=2;
+                var saved=Format.Parse(File.ReadAllText(path));
+                AssertDrag(Format.Edge(saved,"dock")=="right" && Format.EdgeStyle(saved,"dock")=="flush" &&
+                    Format.EdgeStyle(saved,"top")=="melt","appearance controls persist independent shapes and position");
+                var canvas=Get<Canvas>("PreviewCanvas");
+                var rightArea=BarCanvasArea("right","flush");
+                var dock=Format.Each(layout).First(w=>Format.S(w,"surface")=="dock" && Format.S(w,"group")=="left");
+                var at=bounds[Format.S(dock,"id")];
+                AssertDrag(Math.Abs(at.Right-rightArea.Right)<.001 && at.Top>rightArea.Top,"right dock uses the edge below the top bar");
+                var item=Format.Each(layout).First(w=>Format.S(w,"surface")=="desktop" && Format.S(w,"type")=="clock");
+                string id=Format.S(item,"id");
+                var rect=bounds[id];
+                var from=new Point(rect.Left+rect.Width/2,rect.Top+rect.Height/2);
+                var middle=Format.Each(layout).First(w=>Format.S(w,"surface")=="dock" && Format.S(w,"group")=="center");
+                var mid=bounds[Format.S(middle,"id")];
+                var end=new Point(mid.Left+mid.Width*.18,mid.Top+mid.Height*.3);
+                AssertDrag(StartPreviewDrag(from),"select desktop on side dock layout");
+                UpdatePreviewDrag(end);
+                AssertDrag(drag.Surface=="dock" && drag.Group=="center" && Math.Abs(drag.Proposed.Right-rightArea.Right)<.001 &&
+                    drag.Target.Width<drag.Target.Height,"live sidebar insertion and vertical group target");
+                var proposed=drag.Proposed;
+                FinishPreviewDrag(end);
+                AssertDrag(bounds[id]==proposed && Format.S(Choice,"group")=="center","commit matches the side dock preview");
+                Undo();Undo();Undo();Undo();
+                AssertDrag(before==history.Count && File.ReadAllText(path)==original,"undo restores shape, position, and drag");
+                foreach(string edge in new[]{"top","bottom","left","right"}){
+                    bool vertical=Format.Vertical(edge);
+                    Func<double,double,Point> point=(u,v)=>edge=="top"?new Point(u,v):edge=="bottom"?new Point(u,40-v):
+                        edge=="left"?new Point(v,u):new Point(40-v,u);
+                    var melt=EdgeShape.Contour(edge,"melt",vertical?40:140,vertical?140:40,20,0,true);
+                    var flush=EdgeShape.Contour(edge,"flush",vertical?40:140,vertical?140:40,20,0);
+                    AssertDrag(melt.FillContains(point(8,1))&&!melt.FillContains(point(5,8))&&flush.FillContains(point(5,8))&&
+                        melt.FillContains(point(70,39)),"curved melt shoulder, flush side, and free edge on "+edge);
+                }
+            }finally{
+                layout=originalLayout;history.Clear();history.AddRange(keptHistory);Save();Refresh();
             }
         }
         void TestContinuousDock()
@@ -412,6 +432,7 @@ namespace DesktopStudio
             var original=layout;
             try{
                 layout=Format.Parse(Format.JsonText(layout));
+                foreach(string k in new[]{"topBarMaterialOpacity","dockMaterialOpacity","topBarRadius","dockRadius"})layout.Remove(k);
                 var widgets=Format.Widgets(layout);widgets.Clear();
                 layout["dockBackdrop"]="continuous";layout["dockEdgeStyle"]="melt";
                 layout["topBarBackdrop"]="continuous";layout["topBarOpacity"]=53;layout["dockOpacity"]=76;
@@ -456,23 +477,27 @@ namespace DesktopStudio
         }
         void TestBarSpacing()
         {
-            var first=Format.Widget("activeWindow","top","left",192,32);
-            var second=Format.Widget("launcher","top","left",96,36);
-            var middle=Format.Widget("date","top","center",132,32);
-            var last=Format.Widget("clock","top","right",100,32);
-            var items=new[]{first,second,middle,last};
-            foreach(double zoom in new[]{.25,.5,1.0,1.5}){
-                var slots=BarPlacements(items,"top",1000*zoom,700*zoom,zoom).ToDictionary(s=>s.Key,s=>s.Value);
-                // 32 DIP items are centred across the 36 DIP bar set by the launcher: 2 DIP each side.
-                AssertDrag(slots[first]==new Rect(6*zoom,8*zoom,192*zoom,32*zoom)&&slots[second].Top==6*zoom&&
-                    slots[second].Left-slots[first].Right==2*zoom&&slots[last].Right==994*zoom&&
-                    slots[middle].Left==(1000-132)/2*zoom,"bar spacing at monitor preview scale");
-                var packed=BarPlacements(items,"dock",320*zoom,200*zoom,zoom).ToDictionary(s=>s.Key,s=>s.Value);
-                AssertDrag(packed[first].Left==6*zoom&&Math.Abs(packed[last].Right-314*zoom)<.001&&
-                    packed[first].Width<192*zoom&&packed[first].Bottom==192*zoom&&
-                    packed[second].Right<=packed[middle].Left&&packed[middle].Right<=packed[last].Left,
-                    "packed dock rests inside its margins at monitor preview scale");
-            }
+            var original=layout;
+            layout=new System.Collections.Generic.Dictionary<string,object>{{"version",1},{"name","spacing-test"},{"theme",Format.Skin("Midnight")},{"widgets",new System.Collections.ArrayList()}};
+            try{
+                var first=Format.Widget("activeWindow","top","left",192,32);
+                var second=Format.Widget("launcher","top","left",96,36);
+                var middle=Format.Widget("date","top","center",132,32);
+                var last=Format.Widget("clock","top","right",100,32);
+                var items=new[]{first,second,middle,last};
+                foreach(double zoom in new[]{.25,.5,1.0,1.5}){
+                    var slots=BarPlacements(items,"top",1000*zoom,700*zoom,zoom).ToDictionary(s=>s.Key,s=>s.Value);
+                    // 32 DIP items are centred across the 36 DIP bar set by the launcher: 2 DIP each side.
+                    AssertDrag(slots[first]==new Rect(6*zoom,8*zoom,192*zoom,32*zoom)&&slots[second].Top==6*zoom&&
+                        slots[second].Left-slots[first].Right==2*zoom&&slots[last].Right==994*zoom&&
+                        slots[middle].Left==(1000-132)/2*zoom,"bar spacing at monitor preview scale");
+                    var packed=BarPlacements(items,"dock",320*zoom,200*zoom,zoom).ToDictionary(s=>s.Key,s=>s.Value);
+                    AssertDrag(packed[first].Left==6*zoom&&Math.Abs(packed[last].Right-314*zoom)<.001&&
+                        packed[first].Width<192*zoom&&packed[first].Bottom==192*zoom&&
+                        packed[second].Right<=packed[middle].Left&&packed[middle].Right<=packed[last].Left,
+                        "packed dock rests inside its margins at monitor preview scale");
+                }
+            }finally{layout=original;}
         }
         static void AssertDrag(bool result,string message)
         {

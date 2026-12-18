@@ -34,11 +34,13 @@ namespace DesktopStudio
         System.Windows.Interop.HwndSource displaySource;
         System.Windows.Interop.HwndSourceHook displayHook;
         bool displayRefreshQueued,displayRefreshKeepOnScreen;
+        readonly bool autoStartLaunch,launchedWithSelect;
         internal Window ActiveWindow{get{return live!=null && live.Window!=null?live.Window:window;}}
         internal IntPtr ActiveWindowHandle{get{return new System.Windows.Interop.WindowInteropHelper(ActiveWindow).Handle;}}
-        internal Editor(Window window,string profile,bool test,Action<int> publishInspectorDemand=null)
+        internal Editor(Window window,string profile,bool test,Action<int> publishInspectorDemand=null,bool autoStart=false,bool hasSelectArg=false)
         {
             this.window=window;this.path=profile;this.backup=profile+".lastgood";this.test=test;
+            this.autoStartLaunch=autoStart;this.launchedWithSelect=hasSelectArg;
             editorMaterial=new SurfaceMaterial(window,()=>EditorChrome.Contour(window),ApplyEditorMaterial);
             this.publishInspectorDemand=publishInspectorDemand;
             layout=Format.Preset(Format.Presets[0]);
@@ -115,7 +117,7 @@ namespace DesktopStudio
         void StartDockOnLoad(object sender,RoutedEventArgs e)
         {
             window.Loaded-=StartDockOnLoad;
-            StartReplacementDock();
+            if(!modeSwitcherOpen && mode!="qml")StartReplacementDock();
         }
         void StartReplacementDock()
         {
@@ -284,7 +286,7 @@ namespace DesktopStudio
         {
             try{if(File.Exists(path)){diskText=ReadProfileText(path);layout=Format.Parse(diskText);GpuSettings.SyncSidecar(path,layout,test);DesktopSwitchSettings.SyncSidecar(path,layout);status="Layout loaded.";return;}
                 firstRun=true;
-                if(!test){Save();}status="Floating Islands is ready to edit.";
+                if(!test){Save();}status=Format.S(layout,"name")+" is ready to edit.";
             }catch(Exception ex){
                 // The recovery copy is only a stand-in: diskText stays unset, so the real file is loaded
                 // as soon as it can be read (Watch, window activation) instead of the stale copy lingering.
@@ -500,7 +502,7 @@ namespace DesktopStudio
             if(test){Note(message);return;}
             try{string tool=Path.Combine(AppDomain.CurrentDomain.BaseDirectory,exe);if(!File.Exists(tool))throw new FileNotFoundException(exe+" is missing from this installation.");
                 var proc=Process.Start(new ProcessStartInfo(tool,args){UseShellExecute=false,CreateNoWindow=true,WorkingDirectory=AppDomain.CurrentDomain.BaseDirectory});if(proc!=null)proc.Dispose();Note(message);}
-            catch(Exception e){Note(e.GetBaseException().Message);}
+            catch(Exception e){NoteError(e.GetBaseException().Message);}
         }
         internal void TestEditing()
         {

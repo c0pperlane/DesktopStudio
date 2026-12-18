@@ -308,10 +308,12 @@ namespace DesktopStudio
                 QmlCheck(asked.Count==2 && QmlShells.Find("ii").Enabled && QmlShells.Find("ii").Acknowledged && !QmlShells.Find("hello-bar").Enabled &&
                     QmlShells.List().Count(s=>s.Enabled)==1,"accepted notice activates Ii exclusively and turns off Hello · bar");
 
-                // Clicking Windows Widgets (QML off) in the selector turns off all QML dotfiles.
-                var offModeBtn=MergedElements(Get<StackPanel>("QmlSelectorList")).OfType<Button>().Single(b=>AutomationProperties.GetName(b).StartsWith("Windows Widgets (QML off)",StringComparison.Ordinal));
+                // Clicking Windows Ricing (QML off) in the selector turns off all QML dotfiles.
+                var offModeBtn=MergedElements(Get<StackPanel>("QmlSelectorList")).OfType<Button>().Single(b=>AutomationProperties.GetName(b).StartsWith("Windows Ricing (QML off)",StringComparison.Ordinal));
                 offModeBtn.RaiseEvent(new RoutedEventArgs(System.Windows.Controls.Primitives.ButtonBase.ClickEvent));
-                QmlCheck(QmlShells.List().All(s=>!s.Enabled),"Windows Widgets selector option deactivates all QML shells");
+                QmlCheck(QmlShells.List().All(s=>!s.Enabled),"Windows Ricing selector option deactivates all QML shells");
+                var samples=QmlShells.BundledSamples();
+                QmlCheck(samples!=null,"BundledSamples returns sample catalog safely");
 
                 // Settings search from Windows Widgets offers QML Dotfiles matches, and inside QML Dotfiles finds every subsection.
                 ShowView("layout",false);

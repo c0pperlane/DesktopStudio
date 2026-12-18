@@ -113,6 +113,7 @@ namespace DesktopStudio
             bool hadContact=displaySides.TryGetValue(device,out priorContact);
             try{
                 layout=Format.Parse(Format.JsonText(layout));
+                foreach(string k in new[]{"dockEdgeGap","dockThickness","dockRadius","dockItemHeight"})layout.Remove(k);
                 var widgets=Format.Widgets(layout);widgets.Clear();
                 var item=Format.Widget("tasks","dock","center",160,40);
                 widgets.Add(item);

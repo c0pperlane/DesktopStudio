@@ -193,7 +193,7 @@ namespace DesktopStudio
         }
 
         // Single-active dotfile enforcement: activating a shell automatically turns off any other enabled shell.
-        // Passing null turns off all QML shells so Windows Widgets run undisturbed.
+        // Passing null turns off all QML shells so Windows Ricing runs undisturbed.
         internal static void SetActive(QmlShell activeOrNull)
         {
             if(activeOrNull!=null && !activeOrNull.Acknowledged)
@@ -445,6 +445,34 @@ namespace DesktopStudio
             string kind=templateKey=="hello-bar"?"template":"custom";
             string code=TemplateCode(templateKey);
             return Create(name,kind,"",templateKey=="hello-bar"?"":templateKey,(config,home)=>WriteText(Path.Combine(config,"shell.qml"),code));
+        }
+
+        static readonly string[][] BundledSampleCatalog={
+            new[]{"caelestia-lite","Caelestia Lite"},
+            new[]{"workspaces-demo","Workspaces Demo"},
+            new[]{"hello-bar","Hello Bar"},
+            new[]{"services-demo","Services Demo"}
+        };
+
+        internal static List<Tuple<string,string,string>> BundledSamples()
+        {
+            var list=new List<Tuple<string,string,string>>();
+            string root=Path.Combine(AppDomain.CurrentDomain.BaseDirectory,"qt","samples");
+            if(!Directory.Exists(root))return list;
+            foreach(var item in BundledSampleCatalog){
+                string dir=Path.Combine(root,item[0]);
+                if(File.Exists(Path.Combine(dir,"shell.qml")))list.Add(Tuple.Create(item[0],item[1],dir));
+            }
+            return list;
+        }
+
+        internal static QmlShell ImportBundledSample(string folderName,string displayName)
+        {
+            string dir=Path.Combine(AppDomain.CurrentDomain.BaseDirectory,"qt","samples",folderName);
+            var shell=ImportFolder(dir,"",displayName);
+            shell.Manifest["source"]=new Json{{"kind","template"},{"path",""},{"subdir",folderName}};
+            Save(shell);
+            return shell;
         }
 
         // Builds the folder in a staging directory and moves it into place, so a failed import leaves nothing.

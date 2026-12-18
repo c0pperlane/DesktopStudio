@@ -72,30 +72,45 @@ int chooseDock(DWORD studio) {
     if(FAILED(CoInitializeEx(nullptr,COINIT_MULTITHREADED)))return 3;
     IUIAutomation *automation=nullptr;
     if(FAILED(CoCreateInstance(automationClass,nullptr,CLSCTX_INPROC_SERVER,__uuidof(IUIAutomation),reinterpret_cast<void**>(&automation))))return 3;
+    VARIANT swId;VariantInit(&swId);swId.vt=VT_BSTR;swId.bstrVal=SysAllocString(L"SwitcherWidgetsBtn");
+    IUIAutomationCondition *switcherBtn=nullptr;automation->CreatePropertyCondition(UIA_AutomationIdPropertyId,swId,&switcherBtn);
     VARIANT id;VariantInit(&id);id.vt=VT_BSTR;id.bstrVal=SysAllocString(L"WelcomeDockBtn");
     IUIAutomationCondition *button=nullptr;automation->CreatePropertyCondition(UIA_AutomationIdPropertyId,id,&button);
-    int result=4;
+    int result=4;bool pickedMode=false;
     for(ULONGLONG deadline=GetTickCount64()+20000;result && button && GetTickCount64()<deadline;Sleep(200)){
         std::vector<HWND> windows;
         EnumWindows([](HWND w,LPARAM list)->BOOL{reinterpret_cast<std::vector<HWND>*>(list)->push_back(w);return TRUE;},reinterpret_cast<LPARAM>(&windows));
         for(HWND w:windows){
             if(owner(w)!=studio || !IsWindowVisible(w))continue;
-            IUIAutomationElement *root=nullptr,*found=nullptr;
-            if(SUCCEEDED(automation->ElementFromHandle(w,&root)) && root &&
-               SUCCEEDED(root->FindFirst(TreeScope_Descendants,button,&found)) && found){
-                IUIAutomationInvokePattern *invoke=nullptr;
-                if(SUCCEEDED(found->GetCurrentPatternAs(UIA_InvokePatternId,__uuidof(IUIAutomationInvokePattern),reinterpret_cast<void**>(&invoke))) && invoke){
-                    if(SUCCEEDED(invoke->Invoke()))result=0;
-                    invoke->Release();
+            IUIAutomationElement *root=nullptr,*found=nullptr,*sw=nullptr;
+            if(SUCCEEDED(automation->ElementFromHandle(w,&root)) && root){
+                if(!pickedMode && switcherBtn && SUCCEEDED(root->FindFirst(TreeScope_Descendants,switcherBtn,&sw)) && sw){
+                    IUIAutomationInvokePattern *invoke=nullptr;
+                    if(SUCCEEDED(sw->GetCurrentPatternAs(UIA_InvokePatternId,__uuidof(IUIAutomationInvokePattern),reinterpret_cast<void**>(&invoke))) && invoke){
+                        if(SUCCEEDED(invoke->Invoke()))pickedMode=true;
+                        invoke->Release();
+                    }
+                    sw->Release();
+                    root->Release();
+                    if(pickedMode)break;
+                    continue;
                 }
-                found->Release();
+                if(SUCCEEDED(root->FindFirst(TreeScope_Descendants,button,&found)) && found){
+                    IUIAutomationInvokePattern *invoke=nullptr;
+                    if(SUCCEEDED(found->GetCurrentPatternAs(UIA_InvokePatternId,__uuidof(IUIAutomationInvokePattern),reinterpret_cast<void**>(&invoke))) && invoke){
+                        if(SUCCEEDED(invoke->Invoke()))result=0;
+                        invoke->Release();
+                    }
+                    found->Release();
+                }
+                root->Release();
             }
-            if(root)root->Release();
             if(!result)break;
         }
     }
+    if(switcherBtn)switcherBtn->Release();
     if(button)button->Release();
-    VariantClear(&id);automation->Release();CoUninitialize();
+    VariantClear(&swId);VariantClear(&id);automation->Release();CoUninitialize();
     return result;
 }
 

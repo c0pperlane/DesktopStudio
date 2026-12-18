@@ -125,6 +125,7 @@ namespace DesktopStudio
         void TestLiveBarEdge(LiveSession s,string id)
         {
             layout["dragSnap"]=SnapPaddings(16,32);
+            layout.Remove("dynamicIsland");
             layout["topBarEdgeStyle"]="floating";layout["topBarEdgeGap"]=8;layout["topBarThickness"]=36;
             if(!Format.Each(layout).Any(x=>DisplayOf(x)==MonitorIndex && Format.B(x,"enabled",true) && Format.S(x,"surface")=="top")){
                 var clock=NewWidget("clock");SetDisplay(clock,MonitorIndex);clock["surface"]="top";clock["group"]="center";clock["enabled"]=true;

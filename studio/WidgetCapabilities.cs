@@ -173,6 +173,8 @@ namespace DesktopStudio
         internal static void WidgetCapabilityTest()
         {
             var layout=Preset(Presets[0]);
+            layout["theme"]=Skin("Midnight");
+            layout.Remove("topBarRadius");layout.Remove("dockRadius");
             var launch=Widget("launcher","top","left",120,36);
             var spacer=Widget("spacer","top","left",60,36);
             var grid=Widget("cores","desktop","left",320,180);
